@@ -8,7 +8,7 @@ data/
 *.charx
 *.risum
 # 개인 문체 프리셋
-main_prompt.md
+main_prompt*.md
 
 # 비밀·개인정보
 .env
@@ -22,5 +22,3 @@ __pycache__/
 # 시험용 charx는 tools/make_sample_charx.py로 만든다
 *.charx
 .tmp/
-# 개인 문체 프리셋
-main_prompt.md
