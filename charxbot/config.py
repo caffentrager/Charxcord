@@ -1,0 +1,93 @@
+"""환경변수 설정. 의존성 없이 .env를 읽고, 값은 Settings 한 곳에 모은다."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_env(path: Path) -> None:
+    """.env를 읽는다. 이미 설정된 환경변수는 덮어쓰지 않는다."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def _ids(raw: str) -> frozenset[int]:
+    return frozenset(int(x) for x in raw.split(",") if x.strip().isdigit())
+
+
+@dataclass(frozen=True)
+class Settings:
+    token: str = ""
+    # --- 모델 서버 ---
+    llm_url: str = "http://127.0.0.1:8081/v1/chat/completions"
+    llm_model: str = "gemma-4-e4b"
+    max_tokens: int = 600
+    temperature: float = 1.0
+    top_p: float = 0.95
+    top_k: int = 64
+    # --- 컨텍스트 보호 (글자 수 기준) ---
+    history_turns: int = 10            # 채널당 기억할 주고받은 횟수
+    max_input_chars: int = 1500        # 한 메시지에서 모델에 넘기는 최대 글자 수
+    history_char_budget: int = 6000    # 대화 기억으로 함께 보내는 최대 글자 수
+    persona_char_budget: int = 8000    # 캐릭터 카드(설명·성격·상황·예시)에 쓰는 최대 글자 수
+    lore_char_budget: int = 2500       # 로어북에서 끌어오는 최대 글자 수
+    lore_scan_messages: int = 4        # 로어북 키워드를 찾을 최근 메시지 수
+    # --- 답변 나눠 보내기 ---
+    split_reply: bool = True
+    split_max_messages: int = 3
+    split_delay_per_char: float = 0.04
+    split_delay_max: float = 2.0
+    split_max_total_chars: int = 400
+    # --- charx 업로드 ---
+    main_channel_ids: frozenset[int] = frozenset()
+    max_charx_bytes: int = 20 * 1024 * 1024
+    max_channels_per_guild: int = 30
+    upload_cooldown: float = 60.0      # 같은 사람이 연달아 올릴 수 있는 간격(초)
+    # --- 기타 ---
+    inject_time: bool = False          # 현재 날짜·시간대를 프롬프트에 넣을지(롤플레이 몰입을 해칠 수 있어 기본 꺼짐)
+    data_dir: Path = ROOT / "data"
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+        e = os.environ if env is None else env
+        d = cls()
+
+        def num(key: str, default, cast):
+            return cast(e[key]) if e.get(key, "").strip() else default
+
+        return cls(
+            token=e.get("DISCORD_TOKEN", ""),
+            llm_url=e.get("LLM_URL") or d.llm_url,
+            llm_model=e.get("LLM_MODEL") or d.llm_model,
+            max_tokens=num("MAX_TOKENS", d.max_tokens, int),
+            temperature=num("TEMPERATURE", d.temperature, float),
+            top_p=num("TOP_P", d.top_p, float),
+            top_k=num("TOP_K", d.top_k, int),
+            history_turns=num("HISTORY_TURNS", d.history_turns, int),
+            max_input_chars=num("MAX_INPUT_CHARS", d.max_input_chars, int),
+            history_char_budget=num("HISTORY_CHAR_BUDGET", d.history_char_budget, int),
+            persona_char_budget=num("PERSONA_CHAR_BUDGET", d.persona_char_budget, int),
+            lore_char_budget=num("LORE_CHAR_BUDGET", d.lore_char_budget, int),
+            lore_scan_messages=num("LORE_SCAN_MESSAGES", d.lore_scan_messages, int),
+            split_reply=e.get("SPLIT_REPLY", "1") != "0",
+            split_max_messages=num("SPLIT_MAX_MESSAGES", d.split_max_messages, int),
+            split_delay_per_char=num("SPLIT_DELAY_PER_CHAR", d.split_delay_per_char, float),
+            split_delay_max=num("SPLIT_DELAY_MAX", d.split_delay_max, float),
+            split_max_total_chars=num("SPLIT_MAX_TOTAL_CHARS", d.split_max_total_chars, int),
+            main_channel_ids=_ids(e.get("MAIN_CHANNEL_IDS", "")),
+            max_charx_bytes=num("MAX_CHARX_BYTES", d.max_charx_bytes, int),
+            max_channels_per_guild=num("MAX_CHANNELS_PER_GUILD", d.max_channels_per_guild, int),
+            upload_cooldown=num("UPLOAD_COOLDOWN", d.upload_cooldown, float),
+            inject_time=e.get("INJECT_TIME", "0") == "1",
+            data_dir=Path(e["DATA_DIR"]) if e.get("DATA_DIR") else d.data_dir,
+        )

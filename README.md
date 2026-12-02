@@ -1,0 +1,85 @@
+# charx Discord Bot
+
+로컬 llama.cpp(`llama-server`)의 OpenAI 호환 API를 쓰는 디스코드 캐릭터 챗봇입니다.
+**메인 채널에 `.charx` 파일을 올리면**, 카드에 적힌 캐릭터 이름으로 새 채널을 만들고 그 채널에서 캐릭터와 대화합니다.
+
+## 동작
+1. 메인 채널에 `.charx` 파일을 올립니다.
+2. 봇이 카드(`card.json`)를 읽고 캐릭터 이름으로 텍스트 채널을 만듭니다 (메인 채널과 같은 카테고리).
+3. 새 채널에 카드의 첫 인사(`first_mes`)를 올립니다. `{{user}}`는 파일을 올린 사람의 이름으로 바뀝니다. `first_mes`가 없으면 모델이 짧은 첫 장면을 씁니다. 카드에 대표 이미지가 있으면 첫 인사에 붙입니다.
+4. 그 채널에서는 멘션 없이 모든 메시지에 캐릭터가 답합니다. 대화 기억은 `data/`에 저장되어 재시작해도 이어집니다.
+
+## 지원하는 카드 내용
+[Character Card V3 규격](https://github.com/kwaroran/character-card-spec-v3/blob/main/SPEC_V3.md)의 CharX(zip, 루트의 `card.json`)를 읽습니다.
+
+| 카드 필드 | 쓰임 |
+|---|---|
+| `system_prompt` | 기본 롤플레이 지시를 대체. `{{original}}`을 쓰면 기본 지시를 그 자리에 넣음 |
+| `description`, `personality`, `scenario`, `mes_example` | 시스템 프롬프트에 넣음 (글자 수 예산을 넘으면 예시 대화부터 뺌) |
+| `first_mes` | 채널을 열 때 올리는 첫 인사 |
+| `post_history_instructions` | 매번 마지막 사용자 메시지 뒤에 붙임 |
+| `character_book` (로어북) | `constant` 항목은 항상, 나머지는 최근 대화에 키워드가 나올 때 넣음. `selective`, `secondary_keys`, `case_sensitive`, `insertion_order` 지원 |
+| `assets`의 `main` 아이콘 | 첫 인사에 이미지로 첨부 (`embeded://`, `data:` URL, `assets/icon/` 폴더) |
+| `{{char}}`, `{{user}}`, `<BOT>`, `<USER>`, `{{// 주석}}` | 치환·제거 |
+
+**지원하지 않는 것:** Risu 전용 기능(`module.risum`의 스크립트·트리거), 대체 인사 선택, 감정 스프라이트·배경 같은 다른 에셋.
+로어북의 정규식 키(`use_regex`)는 외부에서 올린 파일이라 실행하지 않습니다. `용|드래곤`처럼 `|`로만 나눈 단순한 키만 글자 그대로 풀어 씁니다.
+
+## 준비
+1. Python 3.10 이상, 실행 중인 `llama-server` (`/v1/chat/completions` 지원)
+2. [Discord 개발자 포털](https://discord.com/developers/applications)에서 봇을 만들고 **Message Content Intent**를 켭니다.
+3. 봇 초대: scope `bot`, `applications.commands`, 권한은 **채널 관리, 채널 보기, 메시지 보내기, 메시지 기록 보기, 파일 첨부** (권한 정수 `101392`).
+4. 설치와 설정
+   ```
+   python -m venv .venv
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   copy .env.example .env      # DISCORD_TOKEN 등을 채웁니다
+   ```
+5. 실행: `run_bot.bat` 또는 `.venv\Scripts\python.exe -m charxbot`
+6. 메인 채널로 쓸 채널에서 `/메인채널 설정`을 실행합니다 (또는 `.env`의 `MAIN_CHANNEL_IDS`).
+
+`.env`에는 봇 토큰이 들어가므로 절대 공유하거나 커밋하지 마세요.
+시험용 카드는 `python tools/make_sample_charx.py`로 만들 수 있습니다.
+
+## 슬래시 명령
+| 명령 | 설명 |
+|---|---|
+| `/메인채널 설정·해제·목록` | charx를 올릴 채널 관리 (채널 관리 권한) |
+| `/캐릭터 정보` | 이 채널 캐릭터의 이름·설명·로어북 수 |
+| `/캐릭터 초기화` | 대화 기억을 지우고 첫 인사부터 다시 시작 |
+| `/캐릭터 삭제` | 채널과 저장된 데이터 삭제 (올린 사람 또는 채널 관리 권한) |
+| `/상태` | 모델 서버와 봇 상태 |
+
+캐릭터 채널에서 `//`로 시작하는 메시지에는 캐릭터가 답하지 않습니다 (사람끼리 이야기할 때).
+
+## 안전장치
+- 올라온 파일은 디스크에 풀지 않고 메모리에서 `card.json`과 대표 이미지만 읽습니다. 크기·항목 수 제한이 있습니다.
+- 서버당 캐릭터 채널 수(`MAX_CHANNELS_PER_GUILD`)와 같은 사람의 연속 업로드(`UPLOAD_COOLDOWN`)를 제한합니다.
+- 사용자 메시지에서 모델 제어 토큰을 지우고, 줄머리의 `SYSTEM:` 같은 역할 표시를 무력화합니다. 여러 사람이 말하는 채널이라 메시지 앞에 `(말하는 사람: 이름)`을 붙입니다.
+- 답변의 `@everyone` 등은 핑이 가지 않습니다.
+- 카드 내용은 올린 사람이 쓴 것이므로 모델 프롬프트에 그대로 들어갑니다. 신뢰할 수 있는 사람만 메인 채널에 쓸 수 있게 하세요.
+
+## 구조
+```
+charxbot/
+  config.py    환경변수 → Settings
+  charx.py     charx(zip) 파서, Character·LoreEntry
+  prompt.py    카드 → 시스템 프롬프트, 로어북 선택, 매크로
+  chat.py      대화 엔진 (기억 맞추기, 오류 처리, 첫 인사)
+  llm.py       llama-server 호출
+  store.py     캐릭터 라이브러리, 채널 연결, 대화 기억 (data/ 아래 JSON)
+  textutil.py  입력 정화, 답변 나누기, 채널 이름
+  app.py       디스코드 봇 (업로드 처리, 채널 생성, 대화)
+  commands.py  슬래시 명령
+tests/         pytest (python -m pytest)
+```
+
+## 컨텍스트 조절
+카드가 길면 모델 컨텍스트를 넘길 수 있어, 글자 수 예산으로 막습니다 (`.env.example` 참고).
+`PERSONA_CHAR_BUDGET`(카드), `HISTORY_CHAR_BUDGET`(대화 기억), `LORE_CHAR_BUDGET`(로어북)의 합이 모델 컨텍스트에 들어가도록 맞추세요.
+컨텍스트 초과 오류가 나면 기억을 비우고 한 번 더 시도합니다.
+
+## 데이터와 개인정보
+`data/`(캐릭터 카드, 채널 연결, 채널별 대화 기억)는 저장소에서 제외됩니다. 대화 내용이 이 폴더에 JSON으로 남으므로 공유하지 마세요.
+
+이 프로젝트는 [gemma-discord-bot](https://github.com/caffentrager/gemma-discord-bot)의 입력 정화·답변 나누기·컨텍스트 보호 코드를 나눠서 가져왔습니다.

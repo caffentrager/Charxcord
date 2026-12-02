@@ -1,0 +1,12 @@
+# 비밀·개인정보
+.env
+data/
+# 실행 환경·로그
+.venv/
+__pycache__/
+.pytest_cache/
+*.log
+*.tmp
+# 시험용 charx는 tools/make_sample_charx.py로 만든다
+*.charx
+.tmp/
