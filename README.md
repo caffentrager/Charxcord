@@ -1,4 +1,4 @@
-# charx Discord Bot
+# Charxcord
 
 로컬 llama.cpp(`llama-server`)의 OpenAI 호환 API를 쓰는 디스코드 캐릭터 챗봇입니다.
 **메인 채널에 `.charx` 파일을 올리면**, 카드에 적힌 캐릭터 이름으로 새 채널을 만들고 그 채널에서 캐릭터와 대화합니다.
