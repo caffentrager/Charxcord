@@ -38,9 +38,26 @@ def sanitize_name(name: str) -> str:
     return re.sub(r"\s+", " ", name).strip()[:24] or "사용자"
 
 
-def format_user_turn(name: str, text: str) -> str:
-    """여러 사람이 말하는 채널이므로 누가 말했는지 표시한다(레드팀 비교에서 화자 혼동이 가장 적었던 괄호 형식)."""
-    return f"(말하는 사람: {sanitize_name(name)}) {sanitize_text(text)}"
+def format_user_turn(name: str, text: str, labeled: bool = True) -> str:
+    """채널을 만든 사람({{user}})의 말은 그대로 두고, 다른 사람의 말에만 누가 말했는지 표시한다
+    (레드팀 비교에서 화자 혼동이 가장 적었던 괄호 형식)."""
+    text = sanitize_text(text)
+    return f"(말하는 사람: {sanitize_name(name)}) {text}" if labeled else text
+
+
+SPEAKER_PREFIX = "(말하는 사람:"
+
+
+_ASSET_TAG = re.compile(r"<[\w가-힣.-]{1,40}\|[^<>\n|]{1,40}>")
+
+
+def has_asset_tags(text: str) -> bool:
+    return bool(_ASSET_TAG.search(text))
+
+
+def strip_asset_tags(text: str) -> str:
+    """Risu의 감정 이미지 표식(`<이름|감정>`)을 지운다. 디스코드에서는 글자 그대로 보여서 읽기만 불편하다."""
+    return _ASSET_TAG.sub("", text).strip()
 
 
 def truncate(text: str, limit: int) -> str:

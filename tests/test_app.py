@@ -158,7 +158,7 @@ def test_chat_in_character_channel_replies_with_card_and_remembers(tmp_path):
     system, msgs = llm.calls[0]
     assert "시험용 마녀 리제" in system
     assert msgs[0]["content"] == "(대화 시작)" and msgs[1]["role"] == "assistant"  # 첫 인사가 기억의 시작
-    assert msgs[-1]["content"] == "(말하는 사람: 민수) 안녕하세요"
+    assert msgs[-1]["content"] == "안녕하세요"  # 채널을 만든 사람의 말은 표시 없이 전달
     assert m.reply.called
 
 

@@ -116,3 +116,23 @@ def test_path_traversal_names_are_never_extracted():
     # 디스크에 풀지 않으므로 ../ 이름이 있어도 무해하고, 이미지 후보로도 쓰이지 않는다.
     p = parse_charx(make_charx(files={"../evil.png": b"x", "assets/icon/images/main.png": tiny_png()}))
     assert p.avatar == tiny_png()
+
+
+def test_card_lore_settings_are_read_from_character_book_then_risu_extension():
+    card = copy.deepcopy(CARD)
+    card["data"]["character_book"].update({"scan_depth": 8, "token_budget": 2000, "recursive_scanning": True})
+    c = parse_charx(make_charx(card, {})).character
+    assert (c.lore_scan_depth, c.lore_token_budget, c.lore_recursive) == (8, 2000, True)
+    card = copy.deepcopy(CARD)
+    card["data"]["extensions"] = {"risuai": {"loreSettings": {"scanDepth": 5, "tokenBudget": 800, "recursiveScanning": False}}}
+    c = parse_charx(make_charx(card, {})).character
+    assert (c.lore_scan_depth, c.lore_token_budget, c.lore_recursive) == (5, 800, False)
+    c = parse_charx(make_charx(copy.deepcopy(CARD), {})).character  # 지정이 없으면 0(봇 기본값을 쓴다)
+    assert (c.lore_scan_depth, c.lore_token_budget, c.lore_recursive) == (0, 0, False)
+
+
+def test_garbage_lore_settings_are_ignored():
+    card = copy.deepcopy(CARD)
+    card["data"]["character_book"].update({"scan_depth": "8", "token_budget": -5, "recursive_scanning": "yes"})
+    c = parse_charx(make_charx(card, {})).character
+    assert (c.lore_scan_depth, c.lore_token_budget, c.lore_recursive) == (0, 0, False)

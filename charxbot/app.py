@@ -169,7 +169,8 @@ class Bot(discord.Client):
             return
         async with self.locks[m.channel.id]:
             async with m.channel.typing():
-                reply, error = await self.engine.reply(m.channel.id, char, rec["owner_name"], m.author.display_name, text)
+                reply, error = await self.engine.reply(m.channel.id, char, rec["owner_name"], m.author.display_name, text,
+                                                       speaker_is_owner=m.author.id == rec["owner_id"])
         if error:
             await m.reply(error, mention_author=False, allowed_mentions=NO_MENTIONS)
             return

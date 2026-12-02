@@ -14,13 +14,24 @@
 
 | 카드 필드 | 쓰임 |
 |---|---|
-| `system_prompt` | 기본 롤플레이 지시를 대체. `{{original}}`을 쓰면 기본 지시를 그 자리에 넣음 |
+| `system_prompt` | 공통 프롬프트(아래)를 대체. `{{original}}`을 쓰면 공통 프롬프트를 그 자리에 넣음 |
 | `description`, `personality`, `scenario`, `mes_example` | 시스템 프롬프트에 넣음 (글자 수 예산을 넘으면 예시 대화부터 뺌) |
 | `first_mes` | 채널을 열 때 올리는 첫 인사 |
 | `post_history_instructions` | 매번 마지막 사용자 메시지 뒤에 붙임 |
-| `character_book` (로어북) | `constant` 항목은 항상, 나머지는 최근 대화에 키워드가 나올 때 넣음. `selective`, `secondary_keys`, `case_sensitive`, `insertion_order` 지원 |
+| `character_book` (로어북) | `constant` 항목은 항상, 나머지는 최근 대화에 키워드가 나올 때 넣음. `selective`, `secondary_keys`, `case_sensitive` 지원. 카드의 `scan_depth`(스캔할 메시지 수), `token_budget`, `recursive_scanning`을 따르며, 예산이 모자라면 `insertion_order`가 높은 항목부터 채움(Risu와 같은 규칙). Risu의 이미지 태그 규칙 항목은 제외하고 `@@` 지시어 줄은 지움 |
 | `assets`의 `main` 아이콘 | 첫 인사에 이미지로 첨부 (`embeded://`, `data:` URL, `assets/icon/` 폴더) |
 | `{{char}}`, `{{user}}`, `<BOT>`, `<USER>`, `{{// 주석}}` | 치환·제거 |
+
+로어북은 맨 앞 system이 아니라 **대화 끝의 system 메시지**로 보냅니다(`LORE_POSITION=end`, 기본). Risu의 `@@depth 0`과 같은 위치이고, 맨 앞에 묻어 두면 모델이 훨씬 덜 씁니다. 채팅 템플릿이 중간 system을 거부하면 `LORE_POSITION=system`으로 바꾸세요.
+
+## 공통 프롬프트와 길이
+- 프로젝트 폴더의 `main_prompt.md`가 모든 캐릭터 앞에 붙는 문체·규칙 지시입니다(매 메시지마다 읽어서 봇을 끄지 않고 고칠 수 있음, `{{user}}`/`{{char}}` 사용 가능). 개인 프리셋이라 저장소에서 제외됩니다. 없으면 짧은 기본 지시를 씁니다.
+- 응답 길이(`MAX_TOKENS`)는 카드가 아니라 설정 값입니다(기본 2048). 카드에 들어 있는 건 로어북 설정뿐입니다.
+- 채널을 만든 사람의 말은 표시 없이 그대로 보내고, 다른 사람의 말에만 `(말하는 사람: 이름)`을 붙입니다. 다른 사람이 말하기 시작하면 그때부터 화자 표시 안내가 프롬프트에 들어갑니다.
+
+## 요청·응답 기록 (비교·디버깅)
+`.env`에 `LLM_LOG=1`을 쓰면 모델 서버에 **실제로 보낸 요청(JSON 그대로)과 받은 응답**을 `data/llm_log/`에 남깁니다.
+`last.txt`는 가장 최근 1건을 읽기 좋게 푼 것이고, 날짜별 `.jsonl`에는 전부 쌓입니다. 다른 프런트엔드(Risu 등)의 요청과 나란히 놓고 비교할 때 쓰세요. 대화 내용이 담기므로 `data/`와 함께 저장소에서 제외됩니다.
 
 **지원하지 않는 것:** Risu 전용 기능(`module.risum`의 스크립트·트리거), 대체 인사 선택, 감정 스프라이트·배경 같은 다른 에셋.
 로어북의 정규식 키(`use_regex`)는 외부에서 올린 파일이라 실행하지 않습니다. `용|드래곤`처럼 `|`로만 나눈 단순한 키만 글자 그대로 풀어 씁니다.
@@ -65,8 +76,9 @@ charxbot/
   config.py    환경변수 → Settings
   charx.py     charx(zip) 파서, Character·LoreEntry
   prompt.py    카드 → 시스템 프롬프트, 로어북 선택, 매크로
-  chat.py      대화 엔진 (기억 맞추기, 오류 처리, 첫 인사)
+  chat.py      대화 엔진 (요청 조립, 기억 맞추기, 오류 처리, 첫 인사)
   llm.py       llama-server 호출
+  debuglog.py  요청·응답 기록 (LLM_LOG=1)
   store.py     캐릭터 라이브러리, 채널 연결, 대화 기억 (data/ 아래 JSON)
   textutil.py  입력 정화, 답변 나누기, 채널 이름
   app.py       디스코드 봇 (업로드 처리, 채널 생성, 대화)

@@ -31,7 +31,7 @@ class Settings:
     # --- 모델 서버 ---
     llm_url: str = "http://127.0.0.1:8081/v1/chat/completions"
     llm_model: str = "gemma-4-e4b"
-    max_tokens: int = 600
+    max_tokens: int = 2048
     temperature: float = 1.0
     top_p: float = 0.95
     top_k: int = 64
@@ -39,8 +39,8 @@ class Settings:
     history_turns: int = 10            # 채널당 기억할 주고받은 횟수
     max_input_chars: int = 1500        # 한 메시지에서 모델에 넘기는 최대 글자 수
     history_char_budget: int = 6000    # 대화 기억으로 함께 보내는 최대 글자 수
-    persona_char_budget: int = 8000    # 캐릭터 카드(설명·성격·상황·예시)에 쓰는 최대 글자 수
-    lore_char_budget: int = 2500       # 로어북에서 끌어오는 최대 글자 수
+    persona_char_budget: int = 10000   # 캐릭터 카드(설명·성격·상황·예시)에 쓰는 최대 글자 수
+    lore_char_budget: int = 10000      # 로어북에서 끌어오는 최대 글자 수
     lore_scan_messages: int = 4        # 로어북 키워드를 찾을 최근 메시지 수
     # --- 답변 나눠 보내기 ---
     split_reply: bool = True
@@ -54,6 +54,9 @@ class Settings:
     max_channels_per_guild: int = 30
     upload_cooldown: float = 60.0      # 같은 사람이 연달아 올릴 수 있는 간격(초)
     # --- 기타 ---
+    main_prompt_file: Path = ROOT / "main_prompt.md"  # 모든 캐릭터에 공통으로 앞에 붙는 문체·규칙 지시(없으면 기본 지시)
+    lore_position: str = "end"         # 로어북 위치: end=대화 끝 system 메시지(Risu 방식), system=맨 앞 system에 합침
+    llm_log: bool = False              # 모델 서버에 보낸 요청·응답을 data/llm_log/에 기록(비교·디버깅용)
     inject_time: bool = False          # 현재 날짜·시간대를 프롬프트에 넣을지(롤플레이 몰입을 해칠 수 있어 기본 꺼짐)
     data_dir: Path = ROOT / "data"
 
@@ -88,6 +91,9 @@ class Settings:
             max_charx_bytes=num("MAX_CHARX_BYTES", d.max_charx_bytes, int),
             max_channels_per_guild=num("MAX_CHANNELS_PER_GUILD", d.max_channels_per_guild, int),
             upload_cooldown=num("UPLOAD_COOLDOWN", d.upload_cooldown, float),
+            main_prompt_file=Path(e["MAIN_PROMPT_FILE"]) if e.get("MAIN_PROMPT_FILE") else d.main_prompt_file,
+            lore_position="system" if e.get("LORE_POSITION", "end").strip().lower() == "system" else "end",
+            llm_log=e.get("LLM_LOG", "0") == "1",
             inject_time=e.get("INJECT_TIME", "0") == "1",
             data_dir=Path(e["DATA_DIR"]) if e.get("DATA_DIR") else d.data_dir,
         )

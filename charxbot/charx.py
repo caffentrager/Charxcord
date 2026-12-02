@@ -56,6 +56,10 @@ class Character:
     creator_notes: str = ""
     tags: list[str] = field(default_factory=list)
     lorebook: list[LoreEntry] = field(default_factory=list)
+    # 카드가 지정한 로어북 설정(0이면 지정 없음 → 봇 기본값을 쓴다)
+    lore_scan_depth: int = 0        # 키워드를 찾을 최근 메시지 수
+    lore_token_budget: int = 0      # 로어북이 쓸 수 있는 토큰 수
+    lore_recursive: bool = False    # 고른 항목의 본문에 다른 항목의 키워드가 있으면 그 항목도 켠다
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -151,7 +155,24 @@ def _character(card) -> tuple[Character, dict]:
         tags=_str_list(data.get("tags")),
         lorebook=_lorebook(data.get("character_book")),
     )
+    char.lore_scan_depth, char.lore_token_budget, char.lore_recursive = _lore_settings(data)
     return char, data
+
+
+def _int_in(v, lo: int, hi: int) -> int:
+    return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else 0
+
+
+def _lore_settings(data: dict) -> tuple[int, int, bool]:
+    """(스캔 깊이, 토큰 예산, 재귀 스캔). character_book에 있으면 그것을, 없으면 Risu 확장(extensions.risuai.loreSettings)을 쓴다."""
+    book = data.get("character_book") if isinstance(data.get("character_book"), dict) else {}
+    ext = data.get("extensions") if isinstance(data.get("extensions"), dict) else {}
+    risu = ext.get("risuai") if isinstance(ext.get("risuai"), dict) else {}
+    rl = risu.get("loreSettings") if isinstance(risu.get("loreSettings"), dict) else {}
+    depth = _int_in(book.get("scan_depth"), 1, 50) or _int_in(rl.get("scanDepth"), 1, 50)
+    budget = _int_in(book.get("token_budget"), 1, 100_000) or _int_in(rl.get("tokenBudget"), 1, 100_000)
+    rec = book.get("recursive_scanning", rl.get("recursiveScanning"))
+    return depth, budget, rec is True
 
 
 def _find_avatar(zf: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo], data: dict) -> tuple[bytes | None, str]:

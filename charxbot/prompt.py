@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 from .charx import Character, LoreEntry
+from .textutil import has_asset_tags, strip_asset_tags
 
 DEFAULT_RP_PROMPT = (
     "너는 롤플레이에서 {{char}} 역할을 맡는다. {{char}}의 말과 행동만 쓰고, {{user}}나 다른 사람의 대사와 행동을 "
@@ -37,16 +38,27 @@ def apply_macros(text: str, char: str, user: str) -> str:
     return _USER.sub(lambda _m: user, text)
 
 
+_DIRECTIVE_LINE = re.compile(r"(?m)^[ \t]*@@[^\n]*\n?")
+
+
+def strip_directives(content: str) -> str:
+    """로어북 항목의 Risu 지시어 줄(`@@depth 0`, `@@role system` 등)을 지운다. 위치 지정용이라 모델에게 보일 글이 아니다."""
+    return _DIRECTIVE_LINE.sub("", content).strip()
+
+
 def _fit(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
-def build_persona(c: Character, user_name: str, budget: int) -> str:
-    """카드 내용으로 만든 고정 프롬프트. 글자 수 예산을 넘으면 예시 대화부터 빼고, 그래도 넘으면 본문을 자른다."""
+def build_persona(c: Character, user_name: str, budget: int, main_prompt: str = "", multi_user: bool = False) -> str:
+    """카드 내용으로 만든 고정 프롬프트. 글자 수 예산을 넘으면 예시 대화부터 빼고, 그래도 넘으면 본문을 자른다.
+
+    main_prompt: 모든 캐릭터에 공통인 문체·규칙 지시(없으면 DEFAULT_RP_PROMPT). 카드의 system_prompt가 있으면 그것이 우선한다.
+    multi_user: 채널을 만든 사람 말고 다른 사람도 말하고 있을 때만 화자 표시 안내를 붙인다."""
     def m(t: str) -> str:
         return apply_macros(t, c.name, user_name)
 
-    default = m(DEFAULT_RP_PROMPT)
+    default = m(main_prompt.strip() or DEFAULT_RP_PROMPT)
     head = m(c.system_prompt)
     head = _ORIGINAL.sub(lambda _m: default, head) if head else default
     core = [head, f"[캐릭터: {c.name}]\n{m(c.description)}".rstrip()]
@@ -60,7 +72,7 @@ def build_persona(c: Character, user_name: str, budget: int) -> str:
         block = f"\n\n[대화 예시]\n{ex}"
         if len(text) + len(block) <= budget:
             text += block
-    return text + "\n\n" + m(CHANNEL_NOTE)
+    return text + ("\n\n" + m(CHANNEL_NOTE) if multi_user else "")
 
 
 def _hit(keys: list[str], hay: str, hay_lower: str, case: bool, regex: bool = False) -> bool:
@@ -76,30 +88,52 @@ def _hit(keys: list[str], hay: str, hay_lower: str, case: bool, regex: bool = Fa
     return any((k in hay) if case else (k.lower() in hay_lower) for k in keys if k)
 
 
-def select_lore(entries: list[LoreEntry], scan_text: str, budget: int) -> list[LoreEntry]:
-    """항상 켜진 항목과, 최근 대화에 키워드가 나온 항목을 insertion_order 순으로 예산 안에서 고른다."""
-    lower = scan_text.lower()
+def est_tokens(text: str) -> float:
+    """토큰 수 어림값: 영문은 4글자당 1토큰, 한글 등은 1.3글자당 1토큰. 정확한 토크나이저 없이 예산을 맞추는 용도다."""
+    ascii_n = sum(ord(ch) < 128 for ch in text)
+    return ascii_n / 4 + (len(text) - ascii_n) / 1.3
+
+
+def _active(e: LoreEntry, text: str, lower: str) -> bool:
+    return e.constant or (
+        _hit(e.keys, text, lower, e.case_sensitive, e.use_regex)
+        and (not e.selective or not e.secondary_keys
+             or _hit(e.secondary_keys, text, lower, e.case_sensitive, e.use_regex)))
+
+
+def select_lore(entries: list[LoreEntry], scan_text: str, char_budget: int, token_budget: int = 0,
+                recursive: bool = False) -> list[LoreEntry]:
+    """켜진 로어북 항목을 고른다. 켜지는 조건: constant이거나 최근 대화에 키워드가 나옴(recursive면 켜진 항목의 본문도 대화로 본다).
+
+    예산이 모자라면 insertion_order가 높은 항목부터 채우고(Risu와 같은 규칙) 못 들어가는 항목은 건너뛴다.
+    결과는 insertion_order 오름차순. token_budget은 카드가 정한 토큰 수(0이면 글자 예산만 쓴다)."""
+    cands = [e for e in entries if not has_asset_tags(e.content)]  # 이미지 표식 규칙은 디스코드에서 쓸 수 없어 예산만 먹는다
+    active = [e for e in cands if _active(e, scan_text, scan_text.lower())]
+    if recursive:
+        for _ in range(3):
+            text = scan_text + "\n" + "\n".join(e.content for e in active)
+            ids = {id(e) for e in active}
+            more = [e for e in cands if id(e) not in ids and _active(e, text, text.lower())]
+            if not more:
+                break
+            active += more
     chosen: list[LoreEntry] = []
-    used = 0
-    for e in sorted(entries, key=lambda e: e.insertion_order):
-        on = e.constant or (
-            _hit(e.keys, scan_text, lower, e.case_sensitive, e.use_regex)
-            and (not e.selective or not e.secondary_keys
-                 or _hit(e.secondary_keys, scan_text, lower, e.case_sensitive, e.use_regex)))
-        if not on:
-            continue
-        if used + len(e.content) > budget:
+    chars, toks = 0, 0.0
+    for e in sorted(active, key=lambda e: e.insertion_order, reverse=True):
+        t = est_tokens(e.content)
+        if chars + len(e.content) > char_budget or (token_budget and toks + t > token_budget):
             continue
         chosen.append(e)
-        used += len(e.content)
-    return chosen
+        chars += len(e.content)
+        toks += t
+    return sorted(chosen, key=lambda e: e.insertion_order)
 
 
 def build_dynamic(c: Character, user_name: str, scan_text: str, lore_budget: int, time_note: str = "") -> str:
     parts = []
-    lore = select_lore(c.lorebook, scan_text, lore_budget)
+    lore = select_lore(c.lorebook, scan_text, lore_budget, c.lore_token_budget, c.lore_recursive)
     if lore:
-        body = "\n".join(f"- {apply_macros(e.content, c.name, user_name)}" for e in lore)
+        body = "\n".join(f"- {apply_macros(strip_directives(e.content), c.name, user_name)}" for e in lore)
         parts.append(f"[세계관·설정 참고]\n{body}")
     if time_note:
         parts.append(time_note)
@@ -108,7 +142,7 @@ def build_dynamic(c: Character, user_name: str, scan_text: str, lore_budget: int
 
 def greeting(c: Character, user_name: str) -> str:
     """카드의 첫 인사(first_mes). 없으면 빈 문자열."""
-    return apply_macros(c.first_mes, c.name, user_name).strip()
+    return strip_asset_tags(apply_macros(c.first_mes, c.name, user_name))
 
 
 def post_history(c: Character, user_name: str) -> str:

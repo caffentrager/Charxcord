@@ -1,9 +1,12 @@
 """llama-server(OpenAI 호환 /v1/chat/completions) 호출."""
 from __future__ import annotations
 
+import time
+
 import aiohttp
 
 from .config import Settings
+from .debuglog import LLMLog
 
 
 class LLMHTTPError(Exception):
@@ -23,6 +26,7 @@ class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self.s = settings
         self.session: aiohttp.ClientSession | None = None
+        self.log = LLMLog(settings.data_dir / "llm_log") if settings.llm_log else None
 
     async def start(self) -> None:
         if self.session is None:
@@ -49,8 +53,19 @@ class LLMClient:
             "top_k": self.s.top_k,
             "stream": False,
         }
-        async with self.session.post(self.s.llm_url, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
-            if r.status >= 400:
-                raise LLMHTTPError(r.status, await r.text())
-            data = await r.json()
-        return (data["choices"][0]["message"].get("content") or "").strip()
+        t0 = time.monotonic()
+        try:
+            async with self.session.post(self.s.llm_url, json=payload,
+                                         timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+                if r.status >= 400:
+                    raise LLMHTTPError(r.status, await r.text())
+                data = await r.json()
+            out = (data["choices"][0]["message"].get("content") or "").strip()
+        except Exception as e:  # noqa: BLE001  기록만 남기고 그대로 다시 던진다
+            if self.log:
+                self.log.record(payload, elapsed=time.monotonic() - t0, error=f"{type(e).__name__}: {e}"[:300])
+            raise
+        if self.log:
+            self.log.record(payload, output=out, elapsed=time.monotonic() - t0,
+                            usage=data.get("usage"))
+        return out

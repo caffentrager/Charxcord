@@ -11,7 +11,7 @@ from .charx import Character
 from .config import Settings
 from .llm import LLMClient, LLMHTTPError
 from .store import HistoryStore
-from .textutil import format_user_turn, time_context, truncate
+from .textutil import SPEAKER_PREFIX, format_user_turn, strip_asset_tags, time_context, truncate
 
 log = logging.getLogger("charxbot.chat")
 
@@ -37,10 +37,22 @@ class ChatEngine:
     def __init__(self, settings: Settings, llm: LLMClient, histories: HistoryStore) -> None:
         self.s, self.llm, self.histories = settings, llm, histories
 
-    def system_prompt(self, c: Character, owner: str, scan_text: str) -> str:
-        persona = prompt.build_persona(c, owner, self.s.persona_char_budget)
-        extra = prompt.build_dynamic(c, owner, scan_text, self.s.lore_char_budget,
-                                     time_context() if self.s.inject_time else "")
+    def main_prompt(self) -> str:
+        """모든 캐릭터에 공통인 문체·규칙 지시. 매번 읽어서 봇을 끄지 않고도 고칠 수 있다. 없으면 빈 문자열(기본 지시를 쓴다)."""
+        try:
+            return self.s.main_prompt_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def dynamic_prompt(self, c: Character, owner: str, scan_text: str) -> str:
+        """이번 대화에서 켜진 로어북 항목과(선택) 시간대. 대화마다 달라진다."""
+        return prompt.build_dynamic(c, owner, scan_text, self.s.lore_char_budget,
+                                    time_context() if self.s.inject_time else "")
+
+    def system_prompt(self, c: Character, owner: str, scan_text: str, multi_user: bool = False) -> str:
+        """맨 앞 system. LORE_POSITION=system이면 로어북도 여기에 붙고, end(기본)이면 대화 끝 system 메시지로 따로 간다."""
+        persona = prompt.build_persona(c, owner, self.s.persona_char_budget, self.main_prompt(), multi_user)
+        extra = self.dynamic_prompt(c, owner, scan_text) if self.s.lore_position == "system" else ""
         return "\n\n".join(p for p in (persona, extra) if p)
 
     async def opening(self, c: Character, owner: str) -> str:
@@ -54,25 +66,44 @@ class ChatEngine:
         except (LLMHTTPError, aiohttp.ClientError, asyncio.TimeoutError) as e:
             log.warning("첫 인사 생성 실패: %r", e)
             text = ""
-        return text or f"…{c.name}이(가) 당신을 바라봅니다."
+        return strip_asset_tags(text) or f"…{c.name}이(가) 당신을 바라봅니다."
 
-    async def reply(self, channel_id: int, c: Character, owner: str, speaker: str,
-                    text: str) -> tuple[str | None, str | None]:
-        """(답변, None) 또는 (None, 사용자에게 보여줄 오류 안내). 성공하면 이번 주고받음을 기억에 저장한다."""
-        user_turn = format_user_turn(speaker, truncate(text, self.s.max_input_chars))
+    def build_request(self, channel_id: int, c: Character, owner: str, speaker: str, text: str,
+                      speaker_is_owner: bool = False) -> tuple[str, str, list[dict], str]:
+        """모델에 보낼 요청을 조립한다(호출은 하지 않는다). (기억에 저장할 사용자 턴, system, messages, 마지막 user 내용)."""
+        user_turn = format_user_turn(speaker, truncate(text, self.s.max_input_chars), labeled=not speaker_is_owner)
         hist = self.histories.get(channel_id)
-        scan = "\n".join([*(m["content"] for m in hist[-self.s.lore_scan_messages:]), text])
-        system = self.system_prompt(c, owner, scan)
+        multi = not speaker_is_owner or any(m["content"].startswith(SPEAKER_PREFIX) for m in hist)
+        depth = c.lore_scan_depth or self.s.lore_scan_messages  # 카드가 정한 스캔 깊이가 우선
+        scan = "\n".join([*(m["content"] for m in hist[-depth:]), text])
+        system = self.system_prompt(c, owner, scan, multi)
         post = prompt.post_history(c, owner)
         sent = f"{user_turn}\n\n(캐릭터 지침: {post})" if post else user_turn
+        messages = [*fit_history(hist, self.s.history_char_budget), {"role": "user", "content": sent}]
+        if self.s.lore_position == "end":
+            # Risu의 `@@depth 0`처럼 로어북을 생성 직전(마지막 메시지)에 둔다. 맨 앞 system에 묻어 두면 모델이 훨씬 덜 쓴다.
+            lore = self.dynamic_prompt(c, owner, scan)
+            if lore:
+                messages.append({"role": "system", "content": lore})
+        return user_turn, system, messages, sent
+
+    async def reply(self, channel_id: int, c: Character, owner: str, speaker: str,
+                    text: str, speaker_is_owner: bool = False) -> tuple[str | None, str | None]:
+        """(답변, None) 또는 (None, 사용자에게 보여줄 오류 안내). 성공하면 이번 주고받음을 기억에 저장한다.
+
+        채널을 만든 사람({{user}})의 말은 표시 없이 그대로 보내고, 다른 사람의 말에만 `(말하는 사람: 이름)`을 붙인다.
+        다른 사람이 한 번이라도 말했으면 그때부터 프롬프트에 화자 표시 안내를 넣는다."""
+        user_turn, system, messages, sent = self.build_request(channel_id, c, owner, speaker, text, speaker_is_owner)
+        hist = self.histories.get(channel_id)
         try:
-            out = await self._ask(system, [*fit_history(hist, self.s.history_char_budget), {"role": "user", "content": sent}])
+            out = await self._ask(system, messages)
         except LLMHTTPError as e:
             log.warning("LLM HTTP 오류: %s", e)
             if e.context_overflow and hist:
                 self.histories.delete(channel_id)  # 기억이 너무 길면 비우고 현재 메시지만으로 한 번 더 시도
                 try:
-                    out = await self._ask(system, [{"role": "user", "content": sent}])
+                    tail = [m for m in messages[-1:] if m["role"] == "system"]  # 끝에 붙은 로어북은 유지
+                    out = await self._ask(system, [{"role": "user", "content": sent}, *tail])
                 except (LLMHTTPError, aiohttp.ClientError, asyncio.TimeoutError) as e2:
                     log.warning("재시도도 실패: %r", e2)
                     return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요."
@@ -83,6 +114,7 @@ class ChatEngine:
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             log.warning("LLM 연결 실패: %r", e)
             return None, "지금 모델 서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요."
+        out = strip_asset_tags(out)  # 카드가 시키는 감정 이미지 표식(<이름|감정>)은 디스코드에서 쓸 수 없어 지운다
         if not out:
             return None, "빈 응답이 왔어요. 다시 말해 주세요."
         self.histories.append(channel_id, {"role": "user", "content": user_turn}, {"role": "assistant", "content": out})

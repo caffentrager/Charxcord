@@ -98,8 +98,10 @@ def test_reply_builds_prompt_stores_history_and_triggers_lore(tmp_path):
     out = run(eng.reply(1, c, "민수", "철수", "오두막 구경해도 돼요?"))
     assert out == ("차 마시렴.", None)
     system, msgs, _ = llm.calls[0]
-    assert "시험용 마녀 리제" in system and "이끼가 두껍게" in system and "먹물" not in system
-    assert msgs[-1] == {"role": "user", "content": "(말하는 사람: 철수) 오두막 구경해도 돼요?"}
+    # 로어북(기본 위치=end)은 맨 앞 system이 아니라 마지막 system 메시지로 간다
+    assert "시험용 마녀 리제" in system and "이끼가 두껍게" not in system
+    assert msgs[-1]["role"] == "system" and "이끼가 두껍게" in msgs[-1]["content"] and "먹물" not in msgs[-1]["content"]
+    assert msgs[-2] == {"role": "user", "content": "(말하는 사람: 철수) 오두막 구경해도 돼요?"}  # 소유자가 아니면 표시가 붙는다
     assert [m["role"] for m in eng.histories.get(1)] == ["user", "assistant"]
 
 
@@ -154,3 +156,51 @@ def test_opening_generated_when_missing_and_fallback_on_failure(tmp_path):
     assert run(eng.opening(c, "민수")) == "장면 묘사"
     eng, _ = engine(tmp_path, FakeLLM(aiohttp.ClientConnectionError("x")))
     assert "시험용 마녀 리제" in run(eng.opening(c, "민수"))
+
+
+def test_asset_tags_in_model_reply_are_stripped_before_sending_and_storing(tmp_path):
+    eng, _ = engine(tmp_path, FakeLLM("<리제|웃음>\n\n안녕, 어서 와."))
+    assert run(eng.reply(1, sample_char(), "민수", "철수", "안녕")) == ("안녕, 어서 와.", None)
+    assert eng.histories.get(1)[1]["content"] == "안녕, 어서 와."
+    eng, _ = engine(tmp_path / "b", FakeLLM("<리제|웃음>"))
+    assert run(eng.reply(1, sample_char(), "민수", "철수", "안녕"))[1]  # 태그뿐이면 빈 응답으로 취급
+
+
+def test_owner_turns_are_bare_and_note_appears_once_someone_else_speaks(tmp_path):
+    llm = FakeLLM("a", "b", "c")
+    eng, _ = engine(tmp_path, llm)
+    c = sample_char()
+    run(eng.reply(1, c, "민수", "민수", "안녕", speaker_is_owner=True))
+    assert llm.calls[0][1][-1]["content"] == "안녕" and "[채널 안내]" not in llm.calls[0][0]
+    run(eng.reply(1, c, "민수", "철수", "나도 왔어", speaker_is_owner=False))
+    assert llm.calls[1][1][-1]["content"] == "(말하는 사람: 철수) 나도 왔어" and "[채널 안내]" in llm.calls[1][0]
+    run(eng.reply(1, c, "민수", "민수", "다시 나야", speaker_is_owner=True))  # 한 번 섞였으면 계속 안내를 유지한다
+    assert "[채널 안내]" in llm.calls[2][0]
+
+
+def test_main_prompt_file_is_read_each_time_and_missing_file_is_fine(tmp_path):
+    f = tmp_path / "main.md"
+    s = Settings(data_dir=tmp_path, main_prompt_file=f)
+    eng = ChatEngine(s, FakeLLM(), HistoryStore(tmp_path, 20))
+    assert eng.main_prompt() == ""
+    f.write_text("공통 지시 1", encoding="utf-8")
+    assert "공통 지시 1" in eng.system_prompt(sample_char(), "민수", "")
+    f.write_text("공통 지시 2", encoding="utf-8")
+    assert "공통 지시 2" in eng.system_prompt(sample_char(), "민수", "")
+
+
+def test_lore_position_system_keeps_lore_in_the_first_system_message(tmp_path):
+    llm = FakeLLM("ok")
+    eng, _ = engine(tmp_path, llm, lore_position="system")
+    run(eng.reply(1, sample_char(), "민수", "철수", "오두막 구경해도 돼요?"))
+    system, msgs, _ = llm.calls[0]
+    assert "이끼가 두껍게" in system and msgs[-1]["role"] == "user"
+
+
+def test_overflow_retry_keeps_the_trailing_lore_message(tmp_path):
+    llm = FakeLLM(LLMHTTPError(400, "exceeds the available context size"), "ok")
+    eng, _ = engine(tmp_path, llm)
+    eng.histories.append(1, {"role": "user", "content": "u"}, {"role": "assistant", "content": "a"})
+    run(eng.reply(1, sample_char(), "민수", "철수", "오두막 구경해도 돼요?"))
+    retry = llm.calls[1][1]
+    assert [m["role"] for m in retry] == ["user", "system"] and "이끼가 두껍게" in retry[1]["content"]
