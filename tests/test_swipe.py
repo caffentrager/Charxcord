@@ -106,7 +106,7 @@ def test_answer_gets_controls_and_state(tmp_path):
     say(bot, ch)
     [msg] = ch.live()
     ids = [getattr(i, "item", i).custom_id for i in msg.view.children]
-    assert ids == [f"cx:sw:{a}:777" for a in ("regen", "prev")] + ["cx:sw:idx:777", "cx:sw:next:777", "cx:sw:edit:777", "cx:sw:cont:777", "cx:sw:undo:777"]
+    assert ids == [f"cx:sw:{a}:777" for a in ("regen", "prev")] + ["cx:sw:idx:777", "cx:sw:next:777", "cx:sw:edit:777", "cx:sw:cont:777", "cx:sw:fav:777", "cx:sw:undo:777"]
     assert "1/1" in labels(msg)
     st = bot.swipes.get(777)
     assert st["candidates"] == ["첫 답변입니다."] and st["index"] == 0 and st["controls"] == msg.id

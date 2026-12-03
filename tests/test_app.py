@@ -247,7 +247,7 @@ def buttons_of(view):
 
 def test_upload_notice_has_buttons_and_is_remembered(tmp_path):
     bot, g, m = upload_one(tmp_path)
-    assert buttons_of(m.reply.call_args.kwargs["view"]) == [f"cx:{a}:c:777" for a in ("del", "lore", "persona", "redo", "set")]
+    assert buttons_of(m.reply.call_args.kwargs["view"]) == [f"cx:{a}:c:777" for a in ("del", "lore", "note", "persona", "redo", "set")]
     assert "버튼" in m.reply.call_args.args[0] and "<#777>" in m.reply.call_args.args[0]
     m.notice.add_reaction.assert_not_called()
     rec = bot.bindings.get(777)
@@ -340,7 +340,7 @@ def test_redo_button_recreates_channel_with_same_card_and_moves_the_notice(tmp_p
     assert bot.histories.get(777) == [] and [x["role"] for x in bot.histories.get(888)] == ["assistant"]  # 첫 인사만
     assert "민수" in fresh.send.call_args_list[0].args[0]
     text, view = bot.refresh_notice.call_args.args[1:]
-    assert "<#888>" in text and buttons_of(view) == [f"cx:{a}:c:888" for a in ("del", "lore", "persona", "redo", "set")]
+    assert "<#888>" in text and buttons_of(view) == [f"cx:{a}:c:888" for a in ("del", "lore", "note", "persona", "redo", "set")]
     assert "<#888>" in confirm.edit_original_response.call_args.kwargs["content"]
     bot.mark_notice.assert_not_called()  # 업로드 메시지와 안내는 지우지 않는다
     assert bot.deleted_messages == []

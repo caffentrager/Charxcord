@@ -19,12 +19,12 @@ from . import realm
 from .config import ROOT, Settings, load_env
 from .duo import DuoManager
 from .llm import LLMClient
-from .chatui import (EDIT_LIMIT, MAX_OPTIONS, EditModal, GreetingView, LoreView, PersonaModal, SettingsModal, SwipeButton,
-                     lore_text, swipe_view)
+from .chatui import (EDIT_LIMIT, MAX_OPTIONS, EditModal, GreetingView, LoreView, NoteModal, PersonaModal, SettingsModal,
+                     SwipeButton, lore_text, swipe_view)
 from .panel import (OPEN_ACTIONS, ConfirmView, ModelSelect, PanelButton, main_guide, model_view, notice_text, panel_extras,
                     panel_view)
 from .status import extract_status
-from .store import Bindings, HistoryStore, Library, SwipeStore
+from .store import Bindings, FavoriteStore, HistoryStore, Library, SwipeStore
 from .textutil import channel_name, chunk, sanitize_name, split_reply
 
 log = logging.getLogger("charxbot")
@@ -43,6 +43,7 @@ class Bot(discord.Client):
         self.bindings = Bindings(settings.data_dir)
         self.histories = HistoryStore(settings.data_dir, max(settings.history_keep_turns, settings.history_turns) * 2)
         self.swipes = SwipeStore(settings.data_dir)  # 마지막 답변의 후보들과 조작 버튼 상태
+        self.favorites = FavoriteStore(settings.data_dir)  # ⭐ 즐겨찾기한 답변
         self.engine = ChatEngine(settings, self.llm, self.histories)
         self.duo = DuoManager(self)
         self.engine.conf_for = self.bindings.conf  # 채널별 설정(/캐릭터 설정, /캐릭터 로어북)을 엔진이 읽는다
@@ -83,6 +84,16 @@ class Bot(discord.Client):
         async with self.locks[channel_id]:
             await self.post_opening(channel, got[0]["character"], opening)
 
+    @staticmethod
+    def extra_note(rec: dict) -> str:
+        """채널의 추가 지침(📝)을 시스템 프롬프트 끝에 붙일 글로. 없으면 빈 문자열."""
+        extra = ((rec.get("conf") or {}).get("extra") or "").strip()
+        return ("[추가 지침]\n" + extra) if extra else ""
+
+    def chat_note(self, rec: dict) -> str:
+        """모델에 보내는 시스템 프롬프트 끝에 붙일 채널별 안내: 페르소나 설명과 추가 지침."""
+        return "\n\n".join(x for x in (self.persona_note(rec), self.extra_note(rec)) if x)
+
     def character_of(self, channel_id: int) -> tuple[dict, Character] | None:
         rec = self.bindings.get(channel_id)
         char = self.library.get(rec["character"]) if rec else None
@@ -93,6 +104,7 @@ class Bot(discord.Client):
         rec = self.bindings.unbind(channel_id)
         self.histories.delete(channel_id)
         self.swipes.delete(channel_id)
+        self.favorites.delete(channel_id)
         if rec and not self.bindings.uses(rec["character"]):
             self.library.remove(rec["character"])
         return rec
@@ -205,6 +217,8 @@ class Bot(discord.Client):
         rec, c = got
         if act == "set":
             await interaction.response.send_modal(SettingsModal(self, channel_id))
+        elif act == "note":
+            await interaction.response.send_modal(NoteModal(self, channel_id, (rec.get("conf") or {}).get("extra", "")))
         elif act == "persona":
             p = rec.get("persona") or {}
             await interaction.response.send_modal(PersonaModal(self, channel_id, p.get("name", ""), p.get("description", "")))
@@ -489,7 +503,7 @@ class Bot(discord.Client):
             async with m.channel.typing():
                 reply, error = await self.engine.reply(m.channel.id, char, self.user_name(rec), m.author.display_name, text,
                                                        speaker_is_owner=m.author.id == rec["owner_id"],
-                                                       note=self.persona_note(rec))
+                                                       note=self.chat_note(rec))
         if error:
             await m.reply(error, mention_author=False, allowed_mentions=NO_MENTIONS)
             return
@@ -545,7 +559,8 @@ class Bot(discord.Client):
         pieces, embeds = self.answer_parts(state["candidates"][state["index"]])
         if not pieces and not embeds:
             pieces = ["…"]
-        view = swipe_view(channel_id, state["index"], len(state["candidates"]))
+        view = swipe_view(channel_id, state["index"], len(state["candidates"]),
+                          self.favorites.contains(channel_id, state["candidates"][state["index"]]))
         ids, new_ids, n = list(state["messages"]), [], max(len(pieces), 1)
         for i in range(n):
             last = i == n - 1
@@ -612,18 +627,20 @@ class Bot(discord.Client):
             inp = state["input"]
             async with channel.typing():
                 out, error = await self.engine.regenerate(channel_id, char, self.user_name(rec), inp["speaker"], inp["text"],
-                                                          inp["owner"], self.persona_note(rec))
+                                                          inp["owner"], self.chat_note(rec))
             if error:
                 return error
             self.swipes.add_candidate(channel_id, out)
         elif act == "cont":
             async with channel.typing():
-                out, error = await self.engine.continue_reply(channel_id, char, self.user_name(rec), self.persona_note(rec))
+                out, error = await self.engine.continue_reply(channel_id, char, self.user_name(rec), self.chat_note(rec))
             if error:
                 return error
             current = state["candidates"][state["index"]]
             state["candidates"][state["index"]] = current + ("" if current[-1:].isspace() or out[:1].isspace() else "\n") + out
             self.histories.replace_last(channel_id, state["candidates"][state["index"]])
+        elif act == "fav":  # ⭐ 지금 보이는 답변을 즐겨찾기에 담거나 뺀다(버튼 색으로 표시)
+            self.favorites.toggle(channel_id, state["candidates"][state["index"]], char.name)
         elif act == "undo":
             hist = self.histories.get(channel_id)
             if len(hist) >= 2 and hist[-1]["role"] == "assistant" and hist[-2]["role"] == "user":

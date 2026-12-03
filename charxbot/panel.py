@@ -18,11 +18,12 @@ ACTIONS = {
     "set": ("설정", "⚙️", discord.ButtonStyle.secondary),
     "lore": ("로어북", "📖", discord.ButtonStyle.secondary),
     "persona": ("페르소나", "👤", discord.ButtonStyle.secondary),
+    "note": ("지침", "📝", discord.ButtonStyle.secondary),
 }
-OPEN_ACTIONS = ("greet", "set", "lore", "persona")  # 누르면 설정 창을 여는 버튼들(둘째 줄)
+OPEN_ACTIONS = ("greet", "set", "lore", "persona", "note")  # 누르면 설정 창을 여는 버튼들(둘째 줄)
 
 
-class PanelButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:(?P<act>del|redo|greet|set|lore|persona):(?P<kind>c):(?P<cid>[0-9]+)"):
+class PanelButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:(?P<act>del|redo|greet|set|lore|persona|note):(?P<kind>c):(?P<cid>[0-9]+)"):
     def __init__(self, act: str, kind: str, channel_id: int) -> None:
         label, emoji, style = ACTIONS[act]
         super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style, row=1 if act in OPEN_ACTIONS else 0,
@@ -47,6 +48,7 @@ def panel_extras(char) -> tuple[str, ...]:
     if char.lorebook:
         out.append("lore")
     out.append("persona")
+    out.append("note")
     return tuple(out)
 
 

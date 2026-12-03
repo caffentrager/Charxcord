@@ -353,3 +353,54 @@ class SwipeStore:
             state["candidates"].pop(0)
             state["index"] -= 1
         self.save(channel_id)
+
+
+class FavoriteStore:
+    """채널의 즐겨찾기 답변(⭐). data/favorites/<채널ID>.json에 저장한다. 같은 글은 한 번만 담는다."""
+
+    MAX = 200
+
+    def __init__(self, data_dir: Path) -> None:
+        self.dir = Path(data_dir) / "favorites"
+        self._mem: dict[int, list[dict]] = {}
+
+    def _path(self, channel_id: int) -> Path:
+        return self.dir / f"{channel_id}.json"
+
+    def list(self, channel_id: int) -> list[dict]:
+        if channel_id not in self._mem:
+            data = read_json(self._path(channel_id), [])
+            items = data if isinstance(data, list) else []
+            self._mem[channel_id] = [x for x in items if isinstance(x, dict) and isinstance(x.get("text"), str)]
+        return self._mem[channel_id]
+
+    def _save(self, channel_id: int) -> None:
+        write_json(self._path(channel_id), self._mem[channel_id])
+
+    def contains(self, channel_id: int, text: str) -> bool:
+        return any(x["text"] == text for x in self.list(channel_id))
+
+    def toggle(self, channel_id: int, text: str, character: str = "") -> bool:
+        """담겨 있으면 빼고 False, 없으면 담고 True를 돌려준다. 가득 차면 가장 오래된 것부터 뺀다."""
+        items = self.list(channel_id)
+        if self.contains(channel_id, text):
+            self._mem[channel_id] = [x for x in items if x["text"] != text]
+            added = False
+        else:
+            items.append({"text": text, "character": character,
+                          "saved": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")})
+            del items[:-self.MAX]
+            added = True
+        self._save(channel_id)
+        return added
+
+    def remove(self, channel_id: int, indexes: set[int]) -> None:
+        self._mem[channel_id] = [x for i, x in enumerate(self.list(channel_id)) if i not in indexes]
+        self._save(channel_id)
+
+    def delete(self, channel_id: int) -> None:
+        self._mem.pop(channel_id, None)
+        try:
+            self._path(channel_id).unlink()
+        except OSError:
+            pass

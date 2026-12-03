@@ -170,11 +170,11 @@ def test_none_macro_is_removed():
 def test_panel_extras_follow_the_card():
     from charxbot.panel import panel_extras, panel_view
     plain = Character(name="a", first_mes="hi")
-    assert panel_extras(plain) == ("set", "persona")
+    assert panel_extras(plain) == ("set", "persona", "note")
     rich = Character(name="a", first_mes="hi", alternate_greetings=["b"], lorebook=[object()])
-    assert panel_extras(rich) == ("greet", "set", "lore", "persona")
+    assert panel_extras(rich) == ("greet", "set", "lore", "persona", "note")
     ids = [getattr(i, "item", i).custom_id for i in panel_view("c", 5, panel_extras(rich)).children]
-    assert ids == ["cx:del:c:5", "cx:redo:c:5", "cx:greet:c:5", "cx:set:c:5", "cx:lore:c:5", "cx:persona:c:5"]
+    assert ids == ["cx:del:c:5", "cx:redo:c:5", "cx:greet:c:5", "cx:set:c:5", "cx:lore:c:5", "cx:persona:c:5", "cx:note:c:5"]
     rows = {getattr(i, "item", i).custom_id: getattr(i, "item", i).row for i in panel_view("c", 5, panel_extras(rich)).children}
     assert rows["cx:del:c:5"] == 0 and rows["cx:set:c:5"] == 1 and rows["cx:persona:c:5"] == 1
 

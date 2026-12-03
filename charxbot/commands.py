@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 
 from . import prompt
-from .chatui import ModelView, conf_summary, stats_text
+from .chatui import FavoritesView, ModelView, conf_summary, fav_text, stats_text
 from .export import export_chat
 from .panel import main_guide  # noqa: F401  (다른 곳에서 commands.main_guide로 가져다 쓴다)
 from .textutil import channel_name
@@ -140,6 +140,8 @@ def register_commands(bot: "Bot") -> None:
         route = bot.s.backends().get(conf.get("backend") or "local")
         if conf.get("backend"):
             lines.append("모델: " + (route["label"] if route else f"{conf['backend']} (지금은 설정에 없어 로컬로 대신 써요)"))
+        if conf.get("extra"):
+            lines.append(f"추가 지침: {len(conf['extra'])}자")
         if conf:
             lines.append("설정: " + conf_summary(conf, bot.s) + ("" if conf.get("lore", True) else " · 로어북 꺼짐"))
         if c.unsupported:
@@ -201,6 +203,21 @@ def register_commands(bot: "Bot") -> None:
         if got is None or not await owner_only(interaction, got[0]):
             return
         await bot.open_ui(interaction, "lore", interaction.channel_id)
+
+    @char.command(name="지침", description="이 채널의 캐릭터에게만 덧붙이는 추가 지침을 정합니다")
+    async def note(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await bot.open_ui(interaction, "note", interaction.channel_id)
+
+    @char.command(name="즐겨찾기", description="⭐로 담아 둔 답변을 보고 정리합니다")
+    async def favorites(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.send_message(fav_text(bot, interaction.channel_id),
+                                                view=FavoritesView(bot, interaction.channel_id, interaction.user.id), ephemeral=True)
 
     @char.command(name="모델", description="이 채널의 캐릭터가 쓸 모델(로컬 / Claude / Codex)을 고릅니다")
     async def model(interaction: discord.Interaction) -> None:

@@ -84,14 +84,18 @@ SWIPE_ACTIONS = {
     "edit": ("✏️", None, discord.ButtonStyle.secondary),
     "cont": ("➕", "이어쓰기", discord.ButtonStyle.secondary),
     "undo": ("↩️", "되돌리기", discord.ButtonStyle.danger),
+    "fav": ("⭐", None, discord.ButtonStyle.secondary),
 }
 EDIT_LIMIT = 4000  # 모달 입력 한도
 
 
-class SwipeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:sw:(?P<act>regen|prev|next|edit|cont|undo):(?P<cid>[0-9]+)"):
-    def __init__(self, act: str, channel_id: int, disabled: bool = False) -> None:
+class SwipeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:sw:(?P<act>regen|prev|next|edit|cont|undo|fav):(?P<cid>[0-9]+)"):
+    def __init__(self, act: str, channel_id: int, disabled: bool = False, on: bool = False) -> None:
         emoji, label, style = SWIPE_ACTIONS[act]
+        if on:  # 즐겨찾기에 담긴 답변이면 ⭐를 강조한다
+            style = discord.ButtonStyle.success
         super().__init__(discord.ui.Button(emoji=emoji, label=label, style=style, disabled=disabled,
+                                           row=0 if act in ("regen", "prev", "next", "edit") else 1,
                                            custom_id=f"cx:sw:{act}:{channel_id}"))
         self.act, self.channel_id = act, channel_id
 
@@ -103,16 +107,17 @@ class SwipeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:sw:(?
         await interaction.client.swipe_click(interaction, self.act, self.channel_id)
 
 
-def swipe_view(channel_id: int, index: int, total: int) -> discord.ui.View:
-    """마지막 답변에 붙는 조작 버튼. 첫 줄: 🔄 ◀ 1/3 ▶ ✏️, 둘째 줄: ➕ 이어쓰기, ↩️ 되돌리기."""
+def swipe_view(channel_id: int, index: int, total: int, fav: bool = False) -> discord.ui.View:
+    """마지막 답변에 붙는 조작 버튼. 첫 줄: 🔄 ◀ 1/3 ▶ ✏️, 둘째 줄: ➕ 이어쓰기, ⭐ 즐겨찾기, ↩️ 되돌리기."""
     view = discord.ui.View(timeout=None)
     view.add_item(SwipeButton("regen", channel_id))
     view.add_item(SwipeButton("prev", channel_id, disabled=index <= 0))
     view.add_item(discord.ui.Button(label=f"{index + 1}/{total}", style=discord.ButtonStyle.secondary, disabled=True,
-                                    custom_id=f"cx:sw:idx:{channel_id}"))
+                                    row=0, custom_id=f"cx:sw:idx:{channel_id}"))
     view.add_item(SwipeButton("next", channel_id, disabled=index >= total - 1))
     view.add_item(SwipeButton("edit", channel_id))
     view.add_item(SwipeButton("cont", channel_id))
+    view.add_item(SwipeButton("fav", channel_id, on=fav))
     view.add_item(SwipeButton("undo", channel_id))
     return view
 
@@ -366,3 +371,93 @@ class ModelView(discord.ui.View):
         self.bot.bindings.set_conf(self.channel_id, backend=None if name == "local" else name)
         self.stop()
         await interaction.response.edit_message(content=f"이 채널은 이제 **{routes[name]['label']}**를 써요. 다음 답변부터 적용돼요.", view=None)
+
+
+# ---- 채널별 추가 지침 ----
+NOTE_LIMIT = 1500
+
+
+class NoteModal(discord.ui.Modal, title="추가 지침"):
+    """이 채널의 캐릭터에게만 덧붙이는 지침(문체, 규칙, 분위기 등). 시스템 프롬프트 끝에 붙어서 매 답변에 적용된다. 비우면 해제."""
+
+    def __init__(self, bot: "Bot", channel_id: int, text: str) -> None:
+        super().__init__()
+        self.bot, self.channel_id = bot, channel_id
+        self.text_input = discord.ui.TextInput(label="추가 지침 (비우면 해제)", default=text or None, required=False,
+                                               style=discord.TextStyle.paragraph, max_length=NOTE_LIMIT,
+                                               placeholder="예: 답변은 두 문단 이내로, 존댓말을 유지해 줘.")
+        self.add_item(self.text_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if self.bot.bindings.get(self.channel_id) is None:
+            await interaction.response.send_message("이미 지워진 채널이에요.", ephemeral=True)
+            return
+        text = (self.text_input.value or "").strip()
+        self.bot.bindings.set_conf(self.channel_id, extra=text or None)
+        await interaction.response.send_message(
+            f"추가 지침을 저장했어요({len(text)}자). 다음 답변부터 적용돼요." if text else "추가 지침을 풀었어요.", ephemeral=True)
+
+
+# ---- 즐겨찾기 ----
+FAV_PAGE = 5
+
+
+def fav_text(bot: "Bot", channel_id: int, page: int = 0) -> str:
+    items = bot.favorites.list(channel_id)
+    if not items:
+        return "즐겨찾기한 답변이 없어요. 답변 아래의 ⭐를 눌러 담아 보세요."
+    pages = max(1, -(-len(items) // FAV_PAGE))
+    page = min(max(page, 0), pages - 1)
+    lines = [f"**⭐ 즐겨찾기 {len(items)}개** ({page + 1}/{pages}쪽)"]
+    for i, item in list(enumerate(items))[page * FAV_PAGE:(page + 1) * FAV_PAGE]:
+        flat = re.sub(r"\s+", " ", item["text"]).strip()
+        lines.append(f"**{i + 1}.** {flat[:200]}{'…' if len(flat) > 200 else ''}")
+    return "\n".join(lines)[:1900]
+
+
+class FavoritesView(discord.ui.View):
+    """즐겨찾기 목록. 쪽을 넘기고, 고른 항목을 목록에서 뺀다."""
+
+    def __init__(self, bot: "Bot", channel_id: int, user_id: int, page: int = 0) -> None:
+        super().__init__(timeout=300)
+        self.bot, self.channel_id, self.user_id = bot, channel_id, user_id
+        items = bot.favorites.list(channel_id)
+        self.pages = max(1, -(-len(items) // FAV_PAGE))
+        self.page = min(max(page, 0), self.pages - 1)
+        shown = list(enumerate(items))[self.page * FAV_PAGE:(self.page + 1) * FAV_PAGE]
+        if shown:
+            select = discord.ui.Select(
+                placeholder="목록에서 뺄 항목 선택", min_values=1, max_values=len(shown), row=0,
+                options=[discord.SelectOption(label=f"{i + 1}. {preview(item['text'], 90)}"[:100], value=str(i)) for i, item in shown])
+            select.callback = self.removed
+            self.select = select
+            self.add_item(select)
+        if self.pages > 1:
+            prev_b = discord.ui.Button(label="◀", row=1, disabled=self.page == 0)
+            next_b = discord.ui.Button(label="▶", row=1, disabled=self.page >= self.pages - 1)
+            prev_b.callback, next_b.callback = self.go_prev, self.go_next
+            self.add_item(prev_b)
+            self.add_item(next_b)
+
+    async def refresh(self, interaction: discord.Interaction, page: int) -> None:
+        await interaction.response.edit_message(content=fav_text(self.bot, self.channel_id, page),
+                                                view=FavoritesView(self.bot, self.channel_id, self.user_id, page))
+
+    async def allowed(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("연 사람만 바꿀 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    async def removed(self, interaction: discord.Interaction) -> None:
+        if await self.allowed(interaction):
+            self.bot.favorites.remove(self.channel_id, {int(v) for v in self.select.values})
+            await self.refresh(interaction, self.page)
+
+    async def go_prev(self, interaction: discord.Interaction) -> None:
+        if await self.allowed(interaction):
+            await self.refresh(interaction, self.page - 1)
+
+    async def go_next(self, interaction: discord.Interaction) -> None:
+        if await self.allowed(interaction):
+            await self.refresh(interaction, self.page + 1)
