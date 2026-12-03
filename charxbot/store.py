@@ -185,6 +185,17 @@ class Bindings:
             self.save()
         return rec
 
+    def set_persona(self, channel_id: int, name: str, description: str) -> None:
+        """이 채널에서 {{user}}가 누구인지(이름·설명). 이름이 비면 해제한다."""
+        rec = self.data["channels"].get(str(channel_id))
+        if rec is None:
+            return
+        if name:
+            rec["persona"] = {"name": name, "description": description}
+        else:
+            rec.pop("persona", None)
+        self.save()
+
     def move(self, old_id: int, new_id: int) -> dict | None:
         """캐릭터 채널의 연결을 새 채널 ID로 옮긴다(삭제 후 재생성). 올린 사람, 업로드·안내 메시지 기록은 그대로 이어진다."""
         rec = self.data["channels"].pop(str(old_id), None)
@@ -240,3 +251,64 @@ class HistoryStore:
 
     def count(self) -> int:
         return len(list(self.dir.glob("*.json"))) if self.dir.exists() else 0
+
+    def drop_last(self, channel_id: int | str, n: int) -> list[dict]:
+        """기억의 마지막 n개를 떼어 돌려준다(재생성·되돌리기용)."""
+        hist = self.get(channel_id)
+        dropped = hist[-n:] if n else []
+        self._put(channel_id, hist[:-n] if n else list(hist))
+        return dropped
+
+    def replace_last(self, channel_id: int | str, content: str) -> None:
+        """마지막 메시지(캐릭터의 답변)의 내용을 바꾼다(스와이프·수정·이어쓰기)."""
+        hist = self.get(channel_id)
+        if hist:
+            self._put(channel_id, [*hist[:-1], {**hist[-1], "content": content}])
+
+
+class SwipeStore:
+    """채널의 '마지막 답변' 상태: 답변 후보들과 고른 번호, 그 답변을 이루는 디스코드 메시지 ID, 재생성에 쓸 입력.
+    data/swipes/<채널ID>.json에 저장해서 봇을 재시작해도 버튼이 계속 동작한다. 마지막 답변 하나만 다룬다."""
+
+    MAX_CANDIDATES = 10
+
+    def __init__(self, data_dir: Path) -> None:
+        self.dir = Path(data_dir) / "swipes"
+        self._mem: dict[int, dict | None] = {}
+
+    def _path(self, channel_id: int) -> Path:
+        return self.dir / f"{channel_id}.json"
+
+    def get(self, channel_id: int) -> dict | None:
+        if channel_id not in self._mem:
+            data = read_json(self._path(channel_id), None)
+            ok = (isinstance(data, dict) and isinstance(data.get("candidates"), list) and bool(data["candidates"])
+                  and isinstance(data.get("index"), int) and 0 <= data["index"] < len(data["candidates"]))
+            self._mem[channel_id] = data if ok else None
+        return self._mem[channel_id]
+
+    def set(self, channel_id: int, state: dict) -> None:
+        self._mem[channel_id] = state
+        write_json(self._path(channel_id), state)
+
+    def save(self, channel_id: int) -> None:
+        state = self.get(channel_id)
+        if state is not None:
+            write_json(self._path(channel_id), state)
+
+    def delete(self, channel_id: int) -> None:
+        self._mem.pop(channel_id, None)
+        try:
+            self._path(channel_id).unlink()
+        except OSError:
+            pass
+
+    def add_candidate(self, channel_id: int, text: str) -> None:
+        """새 답변 후보를 추가하고 그것을 고른다. 후보가 너무 많으면 고르지 않은 가장 오래된 것부터 뺀다."""
+        state = self.get(channel_id)
+        state["candidates"].append(text)
+        state["index"] = len(state["candidates"]) - 1
+        while len(state["candidates"]) > self.MAX_CANDIDATES:
+            state["candidates"].pop(0)
+            state["index"] -= 1
+        self.save(channel_id)

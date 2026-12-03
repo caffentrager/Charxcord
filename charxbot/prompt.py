@@ -147,5 +147,15 @@ def greeting(c: Character, user_name: str) -> str:
     return strip_asset_tags(apply_macros(c.first_mes, c.name, user_name))
 
 
+def greeting_options(c: Character, user_name: str) -> list[str]:
+    """고를 수 있는 첫 인사 목록: 카드의 first_mes가 맨 앞, 이어서 대체 인사(alternate_greetings). 빈 것은 뺀다."""
+    out = []
+    for raw in (c.first_mes, *c.alternate_greetings):
+        text = strip_asset_tags(apply_macros(raw, c.name, user_name))
+        if text:
+            out.append(text)
+    return out
+
+
 def post_history(c: Character, user_name: str) -> str:
     return apply_macros(c.post_history_instructions, c.name, user_name).strip()

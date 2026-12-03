@@ -15,6 +15,7 @@ from .textutil import SPEAKER_PREFIX, format_user_turn, strip_asset_tags, time_c
 
 log = logging.getLogger("charxbot.chat")
 
+CONTINUE_NUDGE = "(방금 쓴 네 답변의 바로 뒤를 이어서 써 줘. 앞의 내용을 반복하지 말고, 이어질 부분만 같은 문체로 쓴다.)"
 SCENE_START = "(대화 시작)"  # 기억이 캐릭터의 인사로 시작할 때 앞에 붙이는 자리표시 사용자 턴. 채팅 템플릿이 user로 시작하길 요구한다.
 
 
@@ -55,8 +56,12 @@ class ChatEngine:
         extra = self.dynamic_prompt(c, owner, scan_text) if self.s.lore_position == "system" else ""
         return "\n\n".join(p for p in (persona, extra) if p)
 
-    async def opening(self, c: Character, owner: str) -> str:
-        """채널을 열 때 올릴 첫 인사. 카드에 first_mes가 있으면 그대로, 없으면 모델이 짧은 첫 장면을 쓴다."""
+    async def opening(self, c: Character, owner: str, choice: int | None = None) -> str:
+        """채널을 열 때 올릴 첫 인사. choice가 있으면 greeting_options의 그 번째 인사. 카드에 first_mes가 있으면 그대로, 없으면 모델이 짧은 첫 장면을 쓴다."""
+        if choice is not None:
+            options = prompt.greeting_options(c, owner)
+            if 0 <= choice < len(options):
+                return options[choice]
         text = prompt.greeting(c, owner)
         if text:
             return text
@@ -120,6 +125,45 @@ class ChatEngine:
             return None, "빈 응답이 왔어요. 다시 말해 주세요."
         self.histories.append(channel_id, {"role": "user", "content": user_turn}, {"role": "assistant", "content": out})
         return out, None
+
+    async def regenerate(self, channel_id: int | str, c: Character, owner: str, speaker: str, text: str,
+                         speaker_is_owner: bool = False, note: str = "") -> tuple[str | None, str | None]:
+        """마지막 주고받음(사용자 입력 → 답변)을 지우고 같은 입력으로 답변을 다시 만든다. 실패하면 기억을 원래대로 돌려 놓는다.
+        (새 답변, None) 또는 (None, 사용자에게 보여 줄 오류 안내)."""
+        hist = self.histories.get(channel_id)
+        if len(hist) < 2 or hist[-1]["role"] != "assistant" or hist[-2]["role"] != "user":
+            return None, "다시 만들 답변이 없어요."
+        saved = self.histories.drop_last(channel_id, 2)
+        out, err = await self.reply(channel_id, c, owner, speaker, text, speaker_is_owner, note)
+        if err:
+            self.histories.append(channel_id, *saved)
+        return out, err
+
+    async def continue_reply(self, channel_id: int | str, c: Character, owner: str, note: str = "") -> tuple[str | None, str | None]:
+        """마지막 답변 뒤를 이어 쓴다. 이어 쓰라는 지시는 기억에 남기지 않고, 새로 나온 부분만 돌려준다."""
+        hist = self.histories.get(channel_id)
+        if not hist or hist[-1]["role"] != "assistant":
+            return None, "이어 쓸 답변이 없어요."
+        depth = c.lore_scan_depth or self.s.lore_scan_messages
+        scan = "\n".join(m["content"] for m in hist[-depth:])
+        multi = any(m["content"].startswith(SPEAKER_PREFIX) for m in hist)
+        system = self.system_prompt(c, owner, scan, multi, note)
+        messages = [*fit_history(hist, self.s.history_char_budget), {"role": "user", "content": CONTINUE_NUDGE}]
+        if self.s.lore_position == "end":
+            lore = self.dynamic_prompt(c, owner, scan)
+            if lore:
+                messages.append({"role": "system", "content": lore})
+        try:
+            out = await self._ask(system, messages)
+        except LLMHTTPError as e:
+            log.warning("이어쓰기 LLM HTTP 오류: %s", e)
+            return None, ("캐릭터 설정이나 대화가 너무 길어서 이어 쓰지 못했어요." if e.context_overflow
+                          else "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요.")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            log.warning("이어쓰기 LLM 연결 실패: %r", e)
+            return None, "지금 모델 서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요."
+        out = strip_asset_tags(out)
+        return (out, None) if out else (None, "이어 쓸 내용이 나오지 않았어요.")
 
     async def _ask(self, system: str, messages: list[dict], max_tokens: int | None = None) -> str:
         if max_tokens:

@@ -19,9 +19,10 @@ from . import realm
 from .config import ROOT, Settings, load_env
 from .duo import DuoManager
 from .llm import LLMClient
+from .chatui import EDIT_LIMIT, EditModal, SwipeButton, swipe_view
 from .panel import ConfirmView, PanelButton, notice_text, panel_view
 from .status import extract_status
-from .store import Bindings, HistoryStore, Library
+from .store import Bindings, HistoryStore, Library, SwipeStore
 from .textutil import channel_name, chunk, sanitize_name, split_reply
 
 log = logging.getLogger("charxbot")
@@ -39,6 +40,7 @@ class Bot(discord.Client):
         self.library = Library(settings.data_dir)
         self.bindings = Bindings(settings.data_dir)
         self.histories = HistoryStore(settings.data_dir, settings.history_turns * 2)
+        self.swipes = SwipeStore(settings.data_dir)  # 마지막 답변의 후보들과 조작 버튼 상태
         self.engine = ChatEngine(settings, self.llm, self.histories)
         self.duo = DuoManager(self)
         self._http: aiohttp.ClientSession | None = None
@@ -58,6 +60,26 @@ class Bot(discord.Client):
         """다수대화 메인 채널: 여기에 charx를 두 장 올리면 두 캐릭터가 대화하는 채널이 만들어진다."""
         return set(self.s.duo_main_channel_ids) | self.bindings.duo_main_channels()
 
+    @staticmethod
+    def user_name(rec: dict) -> str:
+        """대화에서 {{user}}로 쓸 이름: 채널의 페르소나 이름, 없으면 채널을 만든 사람의 이름."""
+        return (rec.get("persona") or {}).get("name") or rec["owner_name"]
+
+    @staticmethod
+    def persona_note(rec: dict) -> str:
+        """페르소나 설명을 시스템 프롬프트 끝에 붙일 안내로. 설명이 없으면 빈 문자열."""
+        desc = ((rec.get("persona") or {}).get("description") or "").strip()
+        return ("[{{user}}의 설정]\n" + desc) if desc else ""
+
+    async def restart_with_greeting(self, channel_id: int, opening: str, guild=None) -> None:
+        """대화 기억을 지우고 고른 첫 인사로 새로 시작한다."""
+        got = self.character_of(channel_id)
+        channel = self.get_channel(channel_id) or (guild.get_channel(channel_id) if guild else None)
+        if got is None or channel is None:
+            return
+        async with self.locks[channel_id]:
+            await self.post_opening(channel, got[0]["character"], opening)
+
     def character_of(self, channel_id: int) -> tuple[dict, Character] | None:
         rec = self.bindings.get(channel_id)
         char = self.library.get(rec["character"]) if rec else None
@@ -67,6 +89,7 @@ class Bot(discord.Client):
         """채널이 지워졌을 때 연결과 대화 기억을 정리하고, 아무도 안 쓰는 캐릭터 파일도 지운다. 지운 연결 기록을 돌려준다."""
         rec = self.bindings.unbind(channel_id)
         self.histories.delete(channel_id)
+        self.swipes.delete(channel_id)
         if rec and not self.bindings.uses(rec["character"]):
             self.library.remove(rec["character"])
         return rec
@@ -181,7 +204,7 @@ class Bot(discord.Client):
         base, name, n = channel_name(char.name), channel_name(char.name), 2
         while name in existing:
             name, n = f"{base}-{n}", n + 1
-        opening = await self.engine.opening(char, rec["owner_name"])
+        opening = await self.engine.opening(char, self.user_name(rec))
         try:
             new = await guild.create_text_channel(
                 name, category=getattr(old, "category", None), topic=f"{char.name} · 올린 사람: {rec['owner_name']}"[:1000],
@@ -191,6 +214,7 @@ class Bot(discord.Client):
             return None
         moved = self.bindings.move(channel_id, new.id)
         self.histories.delete(channel_id)
+        self.swipes.delete(channel_id)
         if old is not None:
             try:
                 await old.delete(reason=reason)
@@ -206,7 +230,7 @@ class Bot(discord.Client):
     # ---- 생명주기 ----
     async def setup_hook(self) -> None:
         await self.llm.start()
-        self.add_dynamic_items(PanelButton)  # 안내 메시지의 버튼은 봇을 다시 켜도 동작한다
+        self.add_dynamic_items(PanelButton, SwipeButton)  # 안내 메시지·답변 아래 버튼은 봇을 다시 켜도 동작한다
         try:
             await self.tree.sync()
         except discord.HTTPException as e:  # 명령 등록이 거부돼도 대화 기능은 켜 둔다
@@ -359,6 +383,7 @@ class Bot(discord.Client):
 
     async def post_opening(self, channel: discord.abc.Messageable, character_id: str, opening: str) -> None:
         """첫 인사를 올리고 대화 기억의 시작으로 저장한다. 대표 이미지가 있으면 첫 메시지에 붙인다."""
+        await self.clear_controls(channel.id)  # 이전 답변의 조작 버튼을 치운다(새로 시작하니 더는 쓸 수 없다)
         self.histories.reset(channel.id, {"role": "assistant", "content": opening})
         avatar = self.library.avatar(character_id)
         text, embeds = self.split_status(opening)
@@ -388,27 +413,175 @@ class Bot(discord.Client):
             return
         async with self.locks[m.channel.id]:
             async with m.channel.typing():
-                reply, error = await self.engine.reply(m.channel.id, char, rec["owner_name"], m.author.display_name, text,
-                                                       speaker_is_owner=m.author.id == rec["owner_id"])
+                reply, error = await self.engine.reply(m.channel.id, char, self.user_name(rec), m.author.display_name, text,
+                                                       speaker_is_owner=m.author.id == rec["owner_id"],
+                                                       note=self.persona_note(rec))
         if error:
             await m.reply(error, mention_author=False, allowed_mentions=NO_MENTIONS)
             return
-        await self.send_reply(m, reply)
+        cid = m.channel.id
+        await self.clear_controls(cid)  # 이전 답변의 조작 버튼은 새 답변이 나오면 치운다
+        sent = await self.send_reply(m, reply, view=swipe_view(cid, 0, 1))
+        if sent:
+            self.swipes.set(cid, {
+                "input": {"speaker": m.author.display_name, "text": text, "owner": m.author.id == rec["owner_id"]},
+                "candidates": [reply], "index": 0, "messages": [x.id for x in sent], "controls": sent[-1].id})
 
-    async def send_reply(self, m: discord.Message, reply: str) -> None:
-        text, embeds = self.split_status(reply)  # 상태창은 임베드로 마지막 말풍선에 붙인다
+    def answer_parts(self, reply: str) -> tuple[list[str], list[discord.Embed]]:
+        """답변을 말풍선 조각들과(상태창은 떼어서) 임베드로 나눈다."""
+        text, embeds = self.split_status(reply)
         pieces = [piece for part in split_reply(text, self.s) if part for piece in chunk(part)] if text else []
+        return pieces, embeds
+
+    async def send_reply(self, m: discord.Message, reply: str, view=None) -> list[discord.Message]:
+        """답변을 말풍선으로 보내고 보낸 메시지들을 돌려준다. 조작 버튼(view)은 마지막 말풍선에 붙는다."""
+        pieces, embeds = self.answer_parts(reply)
         if not pieces:
-            await m.reply(embeds=embeds, mention_author=False, allowed_mentions=NO_MENTIONS)
-            return
+            return [await m.reply(embeds=embeds, mention_author=False, allowed_mentions=NO_MENTIONS,
+                                  **({"view": view} if view else {}))]
+        sent = []
         for i, piece in enumerate(pieces):
             extra = {"embeds": embeds} if i == len(pieces) - 1 and embeds else {}
+            if i == len(pieces) - 1 and view is not None:
+                extra["view"] = view
             if i == 0:
-                await m.reply(piece, mention_author=False, allowed_mentions=NO_MENTIONS, **extra)
+                sent.append(await m.reply(piece, mention_author=False, allowed_mentions=NO_MENTIONS, **extra))
                 continue
             async with m.channel.typing():  # 채팅처럼 다음 말풍선 전에 잠깐 '입력 중'을 보여 준다.
                 await asyncio.sleep(min(self.s.split_delay_max, 0.4 + self.s.split_delay_per_char * len(piece)))
-            await m.channel.send(piece, allowed_mentions=NO_MENTIONS, **extra)
+            sent.append(await m.channel.send(piece, allowed_mentions=NO_MENTIONS, **extra))
+        return sent
+
+    # ---- 마지막 답변 조작: 재생성 · 스와이프 · 수정 · 이어쓰기 · 되돌리기 ----
+    async def clear_controls(self, channel_id: int) -> None:
+        """마지막 답변의 조작 버튼을 떼고 상태를 지운다."""
+        state = self.swipes.get(channel_id)
+        if state is None:
+            return
+        self.swipes.delete(channel_id)
+        try:
+            await self.get_partial_messageable(channel_id).get_partial_message(state["controls"]).edit(view=None)
+        except discord.HTTPException as e:
+            log.info("옛 답변의 버튼을 떼지 못했어요(무시): %s", e)
+
+    async def rerender(self, channel_id: int, channel=None) -> None:
+        """고른 후보(state의 index)로 답변 메시지들을 고쳐 그린다. 말풍선 수가 달라지면 더하거나 지우고, 버튼은 마지막에 둔다."""
+        state = self.swipes.get(channel_id)
+        channel = channel or self.get_channel(channel_id)
+        pieces, embeds = self.answer_parts(state["candidates"][state["index"]])
+        if not pieces and not embeds:
+            pieces = ["…"]
+        view = swipe_view(channel_id, state["index"], len(state["candidates"]))
+        ids, new_ids, n = list(state["messages"]), [], max(len(pieces), 1)
+        for i in range(n):
+            last = i == n - 1
+            kw = {"content": pieces[i] if i < len(pieces) else None, "embeds": embeds if last else [],
+                  "view": view if last else None}
+            if i < len(ids):
+                try:
+                    await channel.get_partial_message(ids[i]).edit(**kw)
+                    new_ids.append(ids[i])
+                    continue
+                except discord.NotFound:  # 누가 지웠다: 이 말풍선부터는 새로 보낸다
+                    ids = ids[:i]
+            sent = await channel.send(allowed_mentions=NO_MENTIONS, **{k: v for k, v in kw.items() if v is not None})
+            new_ids.append(sent.id)
+        for mid in ids[n:]:
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass
+        state["messages"], state["controls"] = new_ids, new_ids[-1]
+        self.swipes.save(channel_id)
+
+    async def swipe_click(self, interaction: discord.Interaction, act: str, channel_id: int) -> None:
+        got, state = self.character_of(channel_id), self.swipes.get(channel_id)
+        if got is None or state is None or interaction.message is None or interaction.message.id != state.get("controls"):
+            await interaction.response.send_message("지난 답변이라 더 조작할 수 없어요.", ephemeral=True)
+            return
+        rec, char = got
+        if interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
+            await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
+            return
+        if act == "edit":
+            current = state["candidates"][state["index"]]
+            if len(current) > EDIT_LIMIT:
+                await interaction.response.send_message(f"답변이 {EDIT_LIMIT}자를 넘어서 수정 창에 담을 수 없어요.", ephemeral=True)
+            else:
+                await interaction.response.send_modal(EditModal(self, channel_id, current))
+            return
+        if channel_id in self._busy:
+            await interaction.response.send_message("이미 처리 중이에요.", ephemeral=True)
+            return
+        self._busy.add(channel_id)
+        try:
+            await interaction.response.defer()
+            async with self.locks[channel_id]:
+                error = await self.swipe_action(act, channel_id, rec, char, state, interaction.channel)
+            if error:
+                await interaction.followup.send(error, ephemeral=True)
+        except discord.HTTPException:
+            log.exception("답변 조작 실패")
+        finally:
+            self._busy.discard(channel_id)
+
+    async def swipe_action(self, act: str, channel_id: int, rec: dict, char: Character, state: dict, channel) -> str | None:
+        """버튼 하나를 처리한다. 사용자에게 보여 줄 오류가 있으면 돌려준다."""
+        channel = channel or self.get_channel(channel_id)
+        if act in ("prev", "next"):
+            index = state["index"] + (-1 if act == "prev" else 1)
+            if not 0 <= index < len(state["candidates"]):
+                return None
+            state["index"] = index
+            self.histories.replace_last(channel_id, state["candidates"][index])  # 모델에게 가는 기록도 고른 후보로 바뀐다
+        elif act == "regen":
+            inp = state["input"]
+            async with channel.typing():
+                out, error = await self.engine.regenerate(channel_id, char, self.user_name(rec), inp["speaker"], inp["text"],
+                                                          inp["owner"], self.persona_note(rec))
+            if error:
+                return error
+            self.swipes.add_candidate(channel_id, out)
+        elif act == "cont":
+            async with channel.typing():
+                out, error = await self.engine.continue_reply(channel_id, char, self.user_name(rec), self.persona_note(rec))
+            if error:
+                return error
+            current = state["candidates"][state["index"]]
+            state["candidates"][state["index"]] = current + ("" if current[-1:].isspace() or out[:1].isspace() else "\n") + out
+            self.histories.replace_last(channel_id, state["candidates"][state["index"]])
+        elif act == "undo":
+            hist = self.histories.get(channel_id)
+            if len(hist) >= 2 and hist[-1]["role"] == "assistant" and hist[-2]["role"] == "user":
+                self.histories.drop_last(channel_id, 2)  # 마지막 주고받음(내 말과 답변)을 기억에서 뺀다
+            for mid in state["messages"]:
+                try:
+                    await channel.get_partial_message(mid).delete()
+                except discord.HTTPException:
+                    pass
+            self.swipes.delete(channel_id)
+            return None
+        self.swipes.save(channel_id)
+        await self.rerender(channel_id, channel)
+        return None
+
+    async def apply_edit(self, interaction: discord.Interaction, channel_id: int, text: str) -> None:
+        """✏️ 수정 창에서 보낸 내용으로 마지막 답변(과 이후 대화 기록)을 바꾼다."""
+        got, state = self.character_of(channel_id), self.swipes.get(channel_id)
+        if got is None or state is None:
+            await interaction.response.send_message("지난 답변이라 더 조작할 수 없어요.", ephemeral=True)
+            return
+        if interaction.user.id != got[0]["owner_id"] and not interaction.permissions.manage_channels:
+            await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
+            return
+        if not text:
+            await interaction.response.send_message("빈 답변으로는 바꿀 수 없어요.", ephemeral=True)
+            return
+        state["candidates"][state["index"]] = text
+        self.histories.replace_last(channel_id, text)
+        self.swipes.save(channel_id)
+        await interaction.response.send_message("답변을 고쳤어요.", ephemeral=True)
+        await self.rerender(channel_id, interaction.channel)
 
     # ---- /상태 ----
     async def status_lines(self) -> list[str]:

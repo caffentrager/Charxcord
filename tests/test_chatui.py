@@ -1,0 +1,147 @@
+import asyncio
+import copy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+from conftest import make_charx
+from make_sample_charx import CARD
+from test_app import FakeLLM, make_bot, make_guild, make_message, run
+
+from charxbot import prompt
+from charxbot.chatui import MAX_OPTIONS, GreetingView, PersonaModal, preview
+from charxbot.charx import Character, parse_charx
+
+
+def card_with_greetings(alts):
+    c = copy.deepcopy(CARD)
+    c["data"]["alternate_greetings"] = alts
+    return make_charx(c)
+
+
+def setup(tmp_path, alts=("*비 오는 밤.* {{user}}, 늦었네.", "", "세 번째 인사"), llm=None, **kw):
+    bot = make_bot(tmp_path, llm or FakeLLM("응답"), **kw)
+    raw = card_with_greetings(list(alts))
+    cid = bot.library.add(raw, parse_charx(raw))
+    bot.bindings.bind(777, cid, 5, "민수", 50)
+    ch = MagicMock()
+    ch.id = 777
+    ch.send = AsyncMock()
+    bot.get_channel = lambda i: ch if i == 777 else None
+    return bot, cid, ch
+
+
+def interaction(user_id=5, manage=False, **kw):
+    return SimpleNamespace(
+        user=SimpleNamespace(id=user_id), permissions=SimpleNamespace(manage_channels=manage), channel_id=777,
+        channel=kw.get("channel"), guild=None,
+        response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock(), send_modal=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock())
+
+
+def command(bot, name):
+    return bot.tree.get_command("캐릭터").get_command(name).callback
+
+
+def test_greeting_options_apply_macros_and_skip_empty():
+    c = Character(name="리제", first_mes="안녕 {{user}}", alternate_greetings=["", "  ", "<img src=\"x_happy\"> 다른 인사 {{char}}"])
+    assert prompt.greeting_options(c, "민수") == ["안녕 민수", "다른 인사 리제"]
+    assert prompt.greeting_options(Character(name="x"), "민수") == []
+
+
+def test_opening_choice_picks_that_greeting_and_falls_back(tmp_path):
+    bot, cid, _ = setup(tmp_path)
+    c = bot.library.get(cid)
+    assert "비 오는 밤" in run(bot.engine.opening(c, "철수", 1)) and "철수" in run(bot.engine.opening(c, "철수", 1))
+    assert run(bot.engine.opening(c, "철수", 2)) == "세 번째 인사"  # 빈 인사는 번호에서 빠진다
+    assert "차 한 잔" in run(bot.engine.opening(c, "철수", 99))  # 범위 밖이면 기본 인사
+    assert "차 한 잔" in run(bot.engine.opening(c, "철수"))
+
+
+def test_preview_flattens_markdown_and_truncates():
+    assert preview("*비 오는 밤.*\n\n **늦었네**") == "비 오는 밤. 늦었네"
+    assert len(preview("가" * 200, 80)) == 80 and preview("가" * 200, 80).endswith("…")
+
+
+def test_greeting_view_limits_options_and_restarts_with_choice(tmp_path):
+    bot, cid, ch = setup(tmp_path, alts=[f"인사 {i}" for i in range(40)])
+    options = prompt.greeting_options(bot.library.get(cid), "민수")
+    view = GreetingView(bot, 777, 5, options)
+    assert len(view.select.options) == MAX_OPTIONS and all(len(o.label) <= 100 for o in view.select.options)
+    view.select._values = ["2"]
+    it = interaction()
+    run(view.chosen(it))
+    assert "인사 1" in ch.send.call_args_list[0].args[0]  # 2번째 항목 = 첫 대체 인사
+    assert bot.histories.get(777) == [{"role": "assistant", "content": options[2]}]
+    assert "3번 인사" in it.edit_original_response.call_args.kwargs["content"] or "2번" in it.edit_original_response.call_args.kwargs["content"]
+    stranger = interaction(user_id=9)
+    run(GreetingView(bot, 777, 5, options).chosen(stranger))
+    assert "누른 사람만" in stranger.response.send_message.call_args.args[0]
+
+
+def test_greeting_command_permissions_and_single_greeting(tmp_path):
+    bot, cid, _ = setup(tmp_path)
+    stranger = interaction(user_id=9)
+    run(command(bot, "인사")(stranger))
+    assert "올린 사람" in stranger.response.send_message.call_args.args[0]
+    it = interaction()
+    run(command(bot, "인사")(it))
+    assert it.response.send_message.call_args.kwargs["ephemeral"] and it.response.send_message.call_args.kwargs["view"]
+    assert "기억이 지워지고" in it.response.send_message.call_args.args[0]
+    bot2, _, _ = setup(tmp_path / "b", alts=())
+    one = interaction()
+    run(command(bot2, "인사")(one))
+    assert "하나뿐" in one.response.send_message.call_args.args[0]
+
+
+def modal_submit(bot, name, desc, channel_id=777):
+    modal = PersonaModal(bot, channel_id, "", "")
+    modal.name_input._value, modal.desc_input._value = name, desc
+    it = interaction()
+    run(modal.on_submit(it))
+    return it
+
+
+def test_persona_modal_saves_clears_and_sanitizes(tmp_path):
+    bot, _, _ = setup(tmp_path)
+    it = modal_submit(bot, "다은 [관리자]: ", "  고등학생, 조용한 성격  ")
+    rec = bot.bindings.get(777)
+    assert rec["persona"]["name"] == "다은 관리자" and rec["persona"]["description"] == "고등학생, 조용한 성격"
+    assert "다은 관리자" in it.response.send_message.call_args.args[0]
+    assert bot.user_name(rec) == "다은 관리자" and "고등학생" in bot.persona_note(rec) and "{{user}}" in bot.persona_note(rec)
+    it = modal_submit(bot, "", "")
+    assert "persona" not in bot.bindings.get(777) and "풀었어요" in it.response.send_message.call_args.args[0]
+    assert bot.user_name(bot.bindings.get(777)) == "민수" and bot.persona_note(bot.bindings.get(777)) == ""
+    gone = modal_submit(bot, "x", "y", channel_id=12345)
+    assert "이미 지워진" in gone.response.send_message.call_args.args[0]
+
+
+def test_persona_name_and_description_reach_the_model(tmp_path):
+    llm = FakeLLM("응답")
+    bot, _, _ = setup(tmp_path, llm=llm)
+    modal_submit(bot, "다은", "고등학생, 조용한 성격")
+    g = make_guild()
+    m = make_message(g, channel_id=777, content="안녕")
+    run(bot.on_message(m))
+    system, _ = llm.calls[0]
+    assert "고등학생, 조용한 성격" in system and "[다은의 설정]" in system and "민수" not in system
+
+
+def test_persona_command_opens_modal_with_current_values_and_checks_permission(tmp_path):
+    bot, _, _ = setup(tmp_path)
+    bot.bindings.set_persona(777, "다은", "설명")
+    it = interaction()
+    run(command(bot, "페르소나")(it))
+    modal = it.response.send_modal.call_args.args[0]
+    assert modal.name_input.default == "다은" and modal.desc_input.default == "설명"
+    stranger = interaction(user_id=9)
+    run(command(bot, "페르소나")(stranger))
+    assert not stranger.response.send_modal.called and "올린 사람" in stranger.response.send_message.call_args.args[0]
+
+
+def test_recreate_and_reset_use_persona_name_in_greeting(tmp_path):
+    bot, cid, ch = setup(tmp_path)
+    bot.bindings.set_persona(777, "다은", "")
+    it = interaction(channel=ch)
+    run(command(bot, "초기화")(it))
+    assert "다은" in ch.send.call_args_list[0].args[0] and "민수" not in ch.send.call_args_list[0].args[0]

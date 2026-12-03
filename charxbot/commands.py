@@ -7,6 +7,7 @@ import discord
 from discord import app_commands
 
 from . import prompt
+from .chatui import MAX_OPTIONS, GreetingView, PersonaModal
 
 if TYPE_CHECKING:
     from .app import Bot
@@ -32,7 +33,8 @@ def main_guide(s, duo: bool) -> str:
         "`.charx` 카드를 올리면 캐릭터 이름으로 새 채널을 만들고, 첫 인사를 올려요. 그 채널에서는 멘션 없이 모든 말에 캐릭터가 답해요.",
         "- 파일이 너무 커서 안 올라가면 **RisuRealm 캐릭터 주소**(`realm.risuai.net/character/…`)를 붙여 넣으세요. 봇이 직접 받아와요.",
         "- 만든 뒤 안내 메시지의 **🗑️ 삭제**, **🔄 삭제 후 재생성** 버튼을 쓸 수 있어요(올린 사람 또는 채널 관리 권한, 확인 창이 떠요). 삭제하면 올린 charx 메시지와 안내도 같이 지워져요.",
-        "- 채널에서 `//`로 시작하는 말에는 답하지 않아요. `/캐릭터 초기화`로 처음부터 다시 시작할 수 있어요.",
+        "- 채널에서 `//`로 시작하는 말에는 답하지 않아요. 가장 최근 답변 아래 버튼으로 🔄 재생성, ◀▶ 후보 넘기기, ✏️ 수정, ➕ 이어쓰기, ↩️ 되돌리기를 쓸 수 있어요.",
+        "- `/캐릭터 인사`로 첫 인사를 고르고, `/캐릭터 페르소나`로 내 이름과 설정을 정해요. `/캐릭터 초기화`는 처음부터 다시 시작해요.",
         limits,
     ])
 
@@ -142,9 +144,11 @@ def register_commands(bot: "Bot") -> None:
         if got is None:
             return
         rec, c = got
-        desc = prompt.apply_macros(c.description, c.name, rec["owner_name"])
+        me = bot.user_name(rec)
+        desc = prompt.apply_macros(c.description, c.name, me)
+        persona = rec.get("persona")
         lines = [f"**{c.name}**" + (f" · 제작 {c.creator}" if c.creator else ""),
-                 f"올린 사람: {rec['owner_name']}",
+                 f"올린 사람: {rec['owner_name']}" + (f" · 페르소나: {persona['name']}" if persona else ""),
                  f"로어북 {len(c.lorebook)}개 · 대체 인사 {len(c.alternate_greetings)}개" + (f" · 태그 {', '.join(c.tags[:8])}" if c.tags else ""),
                  desc[:500] + ("…" if len(desc) > 500 else "")]
         await interaction.response.send_message("\n".join(x for x in lines if x), ephemeral=True)
@@ -157,9 +161,40 @@ def register_commands(bot: "Bot") -> None:
         rec, c = got
         await interaction.response.defer(ephemeral=True)
         async with bot.locks[interaction.channel_id]:
-            opening = await bot.engine.opening(c, rec["owner_name"])
+            opening = await bot.engine.opening(c, bot.user_name(rec))
             await bot.post_opening(interaction.channel, rec["character"], opening)
         await interaction.followup.send("대화를 처음부터 다시 시작했어요.", ephemeral=True)
+
+    @char.command(name="인사", description="첫 인사(기본·대체 인사)를 골라 그 인사로 새로 시작합니다")
+    async def greeting(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None:
+            return
+        rec, c = got
+        if interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
+            await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
+            return
+        options = prompt.greeting_options(c, bot.user_name(rec))
+        if len(options) < 2:
+            await interaction.response.send_message("이 카드는 첫 인사가 하나뿐이에요.", ephemeral=True)
+            return
+        note = f" (앞의 {MAX_OPTIONS}개만 보여요)" if len(options) > MAX_OPTIONS else ""
+        await interaction.response.send_message(
+            f"첫 인사 {len(options)}개{note} 중에 고르면 **대화 기억이 지워지고** 그 인사로 새로 시작해요.",
+            view=GreetingView(bot, interaction.channel_id, interaction.user.id, options), ephemeral=True)
+
+    @char.command(name="페르소나", description="이 채널에서 나(사용자)의 이름과 설정을 정합니다")
+    async def persona(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None:
+            return
+        rec, _ = got
+        if interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
+            await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
+            return
+        current_persona = rec.get("persona") or {}
+        await interaction.response.send_modal(PersonaModal(
+            bot, interaction.channel_id, current_persona.get("name", ""), current_persona.get("description", "")))
 
     @char.command(name="삭제", description="이 캐릭터 채널을 지웁니다 (올린 사람 또는 채널 관리 권한)")
     async def delete(interaction: discord.Interaction) -> None:
