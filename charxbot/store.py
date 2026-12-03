@@ -404,3 +404,56 @@ class FavoriteStore:
             self._path(channel_id).unlink()
         except OSError:
             pass
+
+
+class MsgMapStore:
+    """채널의 캐릭터 답변이 어느 디스코드 메시지들로 올라갔는지(분기할 지점을 찾는 데 쓴다).
+    항목: {"ids": [메시지 ID...], "text": 그 답변 글}. 마지막 항목은 스와이프·수정 때 글이 바뀐다. data/msgmap/<채널ID>.json."""
+
+    MAX = 300
+
+    def __init__(self, data_dir: Path) -> None:
+        self.dir = Path(data_dir) / "msgmap"
+        self._mem: dict[int, list[dict]] = {}
+
+    def _path(self, channel_id: int) -> Path:
+        return self.dir / f"{channel_id}.json"
+
+    def _items(self, channel_id: int) -> list[dict]:
+        if channel_id not in self._mem:
+            data = read_json(self._path(channel_id), [])
+            items = data if isinstance(data, list) else []
+            self._mem[channel_id] = [x for x in items if isinstance(x, dict) and isinstance(x.get("ids"), list)
+                                     and isinstance(x.get("text"), str)]
+        return self._mem[channel_id]
+
+    def _save(self, channel_id: int) -> None:
+        write_json(self._path(channel_id), self._mem[channel_id])
+
+    def add(self, channel_id: int, ids: list[int], text: str) -> None:
+        items = self._items(channel_id)
+        items.append({"ids": list(ids), "text": text})
+        del items[:-self.MAX]
+        self._save(channel_id)
+
+    def update_last(self, channel_id: int, ids: list[int], text: str) -> None:
+        items = self._items(channel_id)
+        if items:
+            items[-1] = {"ids": list(ids), "text": text}
+            self._save(channel_id)
+
+    def pop_last(self, channel_id: int) -> None:
+        items = self._items(channel_id)
+        if items:
+            items.pop()
+            self._save(channel_id)
+
+    def find(self, channel_id: int, message_id: int) -> dict | None:
+        return next((x for x in self._items(channel_id) if message_id in x["ids"]), None)
+
+    def delete(self, channel_id: int) -> None:
+        self._mem.pop(channel_id, None)
+        try:
+            self._path(channel_id).unlink()
+        except OSError:
+            pass

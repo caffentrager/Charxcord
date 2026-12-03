@@ -24,7 +24,8 @@ from .chatui import (EDIT_LIMIT, MAX_OPTIONS, EditModal, GreetingView, LoreView,
 from .panel import (OPEN_ACTIONS, ConfirmView, ModelSelect, PanelButton, main_guide, model_view, notice_text, panel_extras,
                     panel_view)
 from .status import extract_status
-from .store import Bindings, FavoriteStore, HistoryStore, Library, SwipeStore
+from .sessions import SessionManager
+from .store import Bindings, FavoriteStore, HistoryStore, Library, MsgMapStore, SwipeStore
 from .textutil import channel_name, chunk, sanitize_name, split_reply
 
 log = logging.getLogger("charxbot")
@@ -44,8 +45,10 @@ class Bot(discord.Client):
         self.histories = HistoryStore(settings.data_dir, max(settings.history_keep_turns, settings.history_turns) * 2)
         self.swipes = SwipeStore(settings.data_dir)  # 마지막 답변의 후보들과 조작 버튼 상태
         self.favorites = FavoriteStore(settings.data_dir)  # ⭐ 즐겨찾기한 답변
+        self.msgmap = MsgMapStore(settings.data_dir)  # 답변이 올라간 메시지들(분기 지점을 찾는 데 쓴다)
         self.engine = ChatEngine(settings, self.llm, self.histories)
         self.duo = DuoManager(self)
+        self.sessions = SessionManager(self)  # 분기·복제, 보관·복원, 비공개·공유
         self.engine.conf_for = self.bindings.conf  # 채널별 설정(/캐릭터 설정, /캐릭터 로어북)을 엔진이 읽는다
         self._http: aiohttp.ClientSession | None = None
         self._busy: set[int] = set()  # 삭제·재생성 버튼을 처리 중인 채널
@@ -106,6 +109,7 @@ class Bot(discord.Client):
         self.histories.delete(channel_id)
         self.swipes.delete(channel_id)
         self.favorites.delete(channel_id)
+        self.msgmap.delete(channel_id)
         if rec and not self.bindings.uses(rec["character"]):
             self.library.remove(rec["character"])
         return rec
@@ -300,6 +304,7 @@ class Bot(discord.Client):
         moved = self.bindings.move(channel_id, new.id)
         self.histories.delete(channel_id)
         self.swipes.delete(channel_id)
+        self.msgmap.delete(channel_id)
         if old is not None:
             try:
                 await old.delete(reason=reason)
@@ -473,6 +478,7 @@ class Bot(discord.Client):
     async def post_opening(self, channel: discord.abc.Messageable, character_id: str, opening: str) -> None:
         """첫 인사를 올리고 대화 기억의 시작으로 저장한다. 대표 이미지가 있으면 첫 메시지에 붙인다."""
         await self.clear_controls(channel.id)  # 이전 답변의 조작 버튼을 치운다(새로 시작하니 더는 쓸 수 없다)
+        self.msgmap.delete(channel.id)  # 새로 시작하니 이전 답변들로는 분기할 수 없다
         self.histories.reset(channel.id, {"role": "assistant", "content": opening})
         avatar = self.library.avatar(character_id)
         text, embeds = self.split_status(opening)
@@ -497,6 +503,12 @@ class Bot(discord.Client):
         if got is None:
             return
         rec, char = got
+        if rec.get("archived"):  # 보관된 채널은 답하지 않는다(안내는 10분에 한 번만)
+            if self.sessions.archived_hint_due(m.channel.id) and not m.content.startswith("//"):
+                await m.reply("📦 보관된 채널이에요. `/캐릭터 복원`으로 다시 쓸 수 있어요.", mention_author=False, allowed_mentions=NO_MENTIONS)
+            return
+        if not self.sessions.may_talk(rec, m.author):  # 비공개 채널에서 허용되지 않은 사람의 말
+            return
         text = m.content.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "").strip()
         if not text or text.startswith("//"):  # `//`로 시작하면 사람끼리 하는 말이라 캐릭터가 끼지 않는다
             return
@@ -519,6 +531,7 @@ class Bot(discord.Client):
             self.swipes.set(cid, {
                 "input": {"speaker": m.author.display_name, "text": text, "owner": m.author.id == rec["owner_id"]},
                 "candidates": [reply], "index": 0, "messages": [x.id for x in sent], "controls": sent[-1].id})
+            self.msgmap.add(cid, [x.id for x in sent], reply)
 
     def streaming_on(self, channel_id: int) -> bool:
         """이 채널에서 글이 실시간으로 보이게 할지: 채널 설정(/캐릭터 스트리밍)이 있으면 그것, 없으면 서버 기본값."""
@@ -650,6 +663,7 @@ class Bot(discord.Client):
             except discord.HTTPException:
                 pass
         state["messages"], state["controls"] = new_ids, new_ids[-1]
+        self.msgmap.update_last(channel_id, new_ids, state["candidates"][state["index"]])
         self.swipes.save(channel_id)
 
     async def swipe_click(self, interaction: discord.Interaction, act: str, channel_id: int) -> None:
@@ -727,6 +741,7 @@ class Bot(discord.Client):
                 except discord.HTTPException:
                     pass
             self.swipes.delete(channel_id)
+            self.msgmap.pop_last(channel_id)
             return None
         self.swipes.save(channel_id)
         await self.rerender(channel_id, channel)

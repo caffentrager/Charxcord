@@ -234,6 +234,95 @@ def register_commands(bot: "Bot") -> None:
         await interaction.response.send_message(fav_text(bot, interaction.channel_id),
                                                 view=FavoritesView(bot, interaction.channel_id, interaction.user.id), ephemeral=True)
 
+    async def source_channel(interaction: discord.Interaction):
+        return interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
+
+    async def finish_branch(interaction: discord.Interaction, rec: dict, history, label: str) -> None:
+        new, error = await bot.sessions.branch(interaction.guild, interaction.channel, rec, history, label)
+        await interaction.followup.send(error or f"🌿 새 채널을 만들었어요: {new.mention}\n"
+                                        "같은 카드·페르소나·설정을 쓰고, 대화는 여기서부터 서로 따로 이어져요.", ephemeral=True)
+
+    @char.command(name="복제", description="지금까지의 대화를 이어받는 새 채널을 만듭니다(가장 최근 답변에서 분기)")
+    async def clone(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        history = bot.sessions.last_answer_history(interaction.channel_id)
+        if not history:
+            await interaction.response.send_message("복제할 대화가 아직 없어요.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await finish_branch(interaction, got[0], history, "복제")
+
+    async def branch_here(interaction: discord.Interaction, message: discord.Message) -> None:
+        got = bot.character_of(interaction.channel_id)
+        if got is None:
+            await interaction.response.send_message("캐릭터 채널의 답변에서만 쓸 수 있어요.", ephemeral=True)
+            return
+        if not await owner_only(interaction, got[0]):
+            return
+        history = bot.sessions.branch_history(interaction.channel_id, message.id)
+        if history is None:
+            await interaction.response.send_message(
+                "이 메시지에서는 분기할 수 없어요. 봇의 답변 메시지에서, 새로 시작하기(초기화·첫 인사 선택) 이후의 답변만 가능해요.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await finish_branch(interaction, got[0], history, "분기")
+
+    tree.add_command(app_commands.ContextMenu(name="여기서 분기", callback=branch_here))
+
+    @char.command(name="보관", description="대화는 그대로 두고 이 채널을 보관합니다(봇이 답하지 않음)")
+    async def archive(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.defer(ephemeral=True)
+        error = await bot.sessions.archive(interaction.channel, got[0])
+        await interaction.followup.send(error or "📦 보관했어요. 대화 기록은 그대로 남아 있고, `/캐릭터 복원`으로 다시 쓸 수 있어요.", ephemeral=True)
+
+    @char.command(name="복원", description="보관한 채널을 다시 씁니다")
+    async def restore(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.defer(ephemeral=True)
+        error = await bot.sessions.restore(interaction.channel, got[0])
+        await interaction.followup.send(error or "복원했어요. 다시 대화할 수 있어요.", ephemeral=True)
+
+    @char.command(name="비공개", description="이 채널을 올린 사람과 공유한 사람에게만 보이게 합니다(봇에 '역할 관리' 권한 필요)")
+    @app_commands.describe(설정="켜기: 비공개, 끄기: 다시 공개")
+    @app_commands.choices(설정=[app_commands.Choice(name="켜기", value="on"), app_commands.Choice(name="끄기", value="off")])
+    async def private(interaction: discord.Interaction, 설정: app_commands.Choice[str]) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.defer(ephemeral=True)
+        error = await bot.sessions.set_private(interaction.channel, got[0], 설정.value == "on")
+        await interaction.followup.send(
+            error or ("🔒 비공개로 바꿨어요. 올린 사람과 `/캐릭터 공유`로 추가한 사람만 볼 수 있어요." if 설정.value == "on" else "🔓 다시 공개했어요."),
+            ephemeral=True)
+
+    @char.command(name="공유", description="비공개 채널을 볼 수 있는 사람을 추가합니다")
+    @app_commands.describe(사용자="이 채널을 보고 대화할 수 있게 할 사람")
+    async def share(interaction: discord.Interaction, 사용자: discord.Member) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.defer(ephemeral=True)
+        error = await bot.sessions.share(interaction.channel, got[0], 사용자, True)
+        note = "" if got[0].get("private") else " (지금은 공개 채널이라 `/캐릭터 비공개`를 켜야 효과가 있어요)"
+        await interaction.followup.send(error or f"{사용자.display_name}님을 추가했어요.{note}", ephemeral=True)
+
+    @char.command(name="공유해제", description="공유했던 사람을 뺍니다")
+    @app_commands.describe(사용자="뺄 사람")
+    async def unshare(interaction: discord.Interaction, 사용자: discord.Member) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.defer(ephemeral=True)
+        error = await bot.sessions.share(interaction.channel, got[0], 사용자, False)
+        await interaction.followup.send(error or f"{사용자.display_name}님을 뺐어요.", ephemeral=True)
+
     @char.command(name="모델", description="이 채널의 캐릭터가 쓸 모델(로컬 / Claude / Codex)을 고릅니다")
     async def model(interaction: discord.Interaction) -> None:
         got = await current(interaction)

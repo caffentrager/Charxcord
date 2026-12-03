@@ -82,7 +82,7 @@ def run(coro):
 
 def test_commands_are_registered(tmp_path):
     names = {c.name for c in make_bot(tmp_path).tree.get_commands()}
-    assert names == {"상태", "메인채널", "캐릭터", "대화"}
+    assert names == {"상태", "메인채널", "캐릭터", "대화", "여기서 분기"}
 
 
 def test_upload_in_main_channel_creates_named_channel_and_greets(tmp_path):
