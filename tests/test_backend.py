@@ -81,6 +81,7 @@ def test_llm_routes_to_the_chosen_backend_with_auth_and_model_name():
 # ---- 엔진 ----
 class KwLLM(FakeLLM):
     async def chat(self, system, messages, **kw):
+        kw.pop("on_delta", None)  # 스트리밍 콜백은 비교 대상이 아니다
         self.kw = kw
         return await super().chat(system, messages, **kw)
 

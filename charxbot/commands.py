@@ -142,6 +142,7 @@ def register_commands(bot: "Bot") -> None:
             lines.append("모델: " + (route["label"] if route else f"{conf['backend']} (지금은 설정에 없어 로컬로 대신 써요)"))
         if conf.get("extra"):
             lines.append(f"추가 지침: {len(conf['extra'])}자")
+        lines.append("실시간 표시: " + ("켜짐" if bot.streaming_on(interaction.channel_id) else "꺼짐"))
         if conf:
             lines.append("설정: " + conf_summary(conf, bot.s) + ("" if conf.get("lore", True) else " · 로어북 꺼짐"))
         if c.unsupported:
@@ -203,6 +204,20 @@ def register_commands(bot: "Bot") -> None:
         if got is None or not await owner_only(interaction, got[0]):
             return
         await bot.open_ui(interaction, "lore", interaction.channel_id)
+
+    @char.command(name="스트리밍", description="답변이 만들어지는 동안 글이 실시간으로 보이게 할지 정합니다")
+    @app_commands.describe(설정="켜기·끄기·기본(서버 설정 따름)")
+    @app_commands.choices(설정=[app_commands.Choice(name="켜기", value="on"), app_commands.Choice(name="끄기", value="off"),
+                                app_commands.Choice(name="기본(서버 설정 따름)", value="default")])
+    async def streaming(interaction: discord.Interaction, 설정: app_commands.Choice[str]) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        bot.bindings.set_conf(interaction.channel_id, stream={"on": True, "off": False}.get(설정.value))
+        now = "켜짐" if bot.streaming_on(interaction.channel_id) else "꺼짐"
+        await interaction.response.send_message(
+            f"실시간 표시: **{now}**" + (" (서버 기본값)" if 설정.value == "default" else "")
+            + ". 꺼도 '생각하는 중' 메시지와 ⏹ 중지 버튼은 나와요.", ephemeral=True)
 
     @char.command(name="지침", description="이 채널의 캐릭터에게만 덧붙이는 추가 지침을 정합니다")
     async def note(interaction: discord.Interaction) -> None:

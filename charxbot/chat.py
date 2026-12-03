@@ -104,7 +104,7 @@ class ChatEngine:
 
     async def reply(self, channel_id: int | str, c: Character, owner: str, speaker: str,
                     text: str, speaker_is_owner: bool = False, note: str = "",
-                    max_tokens: int | None = None) -> tuple[str | None, str | None]:
+                    max_tokens: int | None = None, on_delta: Callable[[str], None] | None = None) -> tuple[str | None, str | None]:
         """(답변, None) 또는 (None, 사용자에게 보여줄 오류 안내). 성공하면 이번 주고받음을 기억에 저장한다.
 
         채널을 만든 사람({{user}})의 말은 표시 없이 그대로 보내고, 다른 사람의 말에만 `(말하는 사람: 이름)`을 붙인다.
@@ -112,14 +112,14 @@ class ChatEngine:
         user_turn, system, messages, sent = self.build_request(channel_id, c, owner, speaker, text, speaker_is_owner, note)
         hist = self.histories.get(channel_id)
         try:
-            out = await self._ask(system, messages, max_tokens, channel_id)
+            out = await self._ask(system, messages, max_tokens, channel_id, on_delta)
         except LLMHTTPError as e:
             log.warning("LLM HTTP 오류: %s", e)
             if e.context_overflow and hist:
                 self.histories.delete(channel_id)  # 기억이 너무 길면 비우고 현재 메시지만으로 한 번 더 시도
                 try:
                     tail = [m for m in messages[-1:] if m["role"] == "system"]  # 끝에 붙은 로어북은 유지
-                    out = await self._ask(system, [{"role": "user", "content": sent}, *tail], max_tokens, channel_id)
+                    out = await self._ask(system, [{"role": "user", "content": sent}, *tail], max_tokens, channel_id, on_delta)
                 except (LLMHTTPError, aiohttp.ClientError, asyncio.TimeoutError) as e2:
                     log.warning("재시도도 실패: %r", e2)
                     return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요." + self.backend_hint(channel_id)
@@ -137,19 +137,25 @@ class ChatEngine:
         return out, None
 
     async def regenerate(self, channel_id: int | str, c: Character, owner: str, speaker: str, text: str,
-                         speaker_is_owner: bool = False, note: str = "") -> tuple[str | None, str | None]:
+                         speaker_is_owner: bool = False, note: str = "",
+                         on_delta: Callable[[str], None] | None = None) -> tuple[str | None, str | None]:
         """마지막 주고받음(사용자 입력 → 답변)을 지우고 같은 입력으로 답변을 다시 만든다. 실패하면 기억을 원래대로 돌려 놓는다.
         (새 답변, None) 또는 (None, 사용자에게 보여 줄 오류 안내)."""
         hist = self.histories.get(channel_id)
         if len(hist) < 2 or hist[-1]["role"] != "assistant" or hist[-2]["role"] != "user":
             return None, "다시 만들 답변이 없어요."
         saved = self.histories.drop_last(channel_id, 2)
-        out, err = await self.reply(channel_id, c, owner, speaker, text, speaker_is_owner, note)
+        try:
+            out, err = await self.reply(channel_id, c, owner, speaker, text, speaker_is_owner, note, on_delta=on_delta)
+        except BaseException:  # 중지(취소)돼도 지웠던 기억을 되돌려 놓는다
+            self.histories.append(channel_id, *saved)
+            raise
         if err:
             self.histories.append(channel_id, *saved)
         return out, err
 
-    async def continue_reply(self, channel_id: int | str, c: Character, owner: str, note: str = "") -> tuple[str | None, str | None]:
+    async def continue_reply(self, channel_id: int | str, c: Character, owner: str, note: str = "",
+                             on_delta: Callable[[str], None] | None = None) -> tuple[str | None, str | None]:
         """마지막 답변 뒤를 이어 쓴다. 이어 쓰라는 지시는 기억에 남기지 않고, 새로 나온 부분만 돌려준다."""
         hist = self.histories.get(channel_id)
         if not hist or hist[-1]["role"] != "assistant":
@@ -164,7 +170,7 @@ class ChatEngine:
             if lore:
                 messages.append({"role": "system", "content": lore})
         try:
-            out = await self._ask(system, messages, None, channel_id)
+            out = await self._ask(system, messages, None, channel_id, on_delta)
         except LLMHTTPError as e:
             log.warning("이어쓰기 LLM HTTP 오류: %s", e)
             return None, ("캐릭터 설정이나 대화가 너무 길어서 이어 쓰지 못했어요." if e.context_overflow
@@ -189,7 +195,7 @@ class ChatEngine:
         return fit_history(hist[-self.s.history_turns * 2:], budget)
 
     async def _ask(self, system: str, messages: list[dict], max_tokens: int | None = None,
-                   channel_id: int | str | None = None) -> str:
+                   channel_id: int | str | None = None, on_delta: Callable[[str], None] | None = None) -> str:
         """채널 설정(온도·top_p·top_k·최대 토큰)을 얹어 모델을 부르고, 토큰 수·속도를 채널별로 기억해 둔다."""
         conf = self.conf(channel_id)
         kw = {k: conf[k] for k in ("temperature", "top_p", "top_k") if k in conf}
@@ -198,6 +204,8 @@ class ChatEngine:
             kw["max_tokens"] = limit
         if conf.get("backend"):
             kw["backend"] = conf["backend"]
+        if on_delta is not None:
+            kw["on_delta"] = on_delta
         out = await self.llm.chat(system, messages, **kw)
         stats = getattr(out, "stats", None)
         if stats and channel_id is not None:

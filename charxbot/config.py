@@ -49,6 +49,8 @@ class Settings:
     lore_char_budget: int = 10000      # 로어북에서 끌어오는 최대 글자 수
     lore_scan_messages: int = 4        # 로어북 키워드를 찾을 최근 메시지 수
     # --- 답변 나눠 보내기 ---
+    streaming: bool = True             # 답변을 만드는 동안 글이 실시간으로 보이게(채널별로 /캐릭터 스트리밍에서 바꿈)
+    stream_interval: float = 1.2       # 실시간 메시지를 고치는 간격(초). 디스코드 요청 제한을 지키려고 너무 줄이지 않는다
     split_reply: bool = True
     status_embed: bool = True          # 답변 속 상태창([( 이름 | 키: 값 … )])을 임베드로 보여 줄지
     split_max_messages: int = 3
@@ -109,6 +111,8 @@ class Settings:
             persona_char_budget=num("PERSONA_CHAR_BUDGET", d.persona_char_budget, int),
             lore_char_budget=num("LORE_CHAR_BUDGET", d.lore_char_budget, int),
             lore_scan_messages=num("LORE_SCAN_MESSAGES", d.lore_scan_messages, int),
+            streaming=e.get("STREAMING", "1") != "0",
+            stream_interval=num("STREAM_INTERVAL", d.stream_interval, float),
             split_reply=e.get("SPLIT_REPLY", "1") != "0",
             status_embed=e.get("STATUS_EMBED", "1") != "0",
             split_max_messages=num("SPLIT_MAX_MESSAGES", d.split_max_messages, int),

@@ -24,8 +24,11 @@ class FakeChannel:
 
     async def send(self, content=None, embeds=None, view=None, allowed_mentions=None, file=None, **kw):
         self.next_id += 1
-        self.msgs[self.next_id] = SimpleNamespace(id=self.next_id, content=content, embeds=embeds or [], view=view, deleted=False)
-        return self.msgs[self.next_id]
+        mid = self.next_id
+        self.msgs[mid] = SimpleNamespace(id=mid, content=content, embeds=embeds or [], view=view, deleted=False,
+                                         delete=lambda: self.get_partial_message(mid).delete(),
+                                         edit=lambda **kw: self.get_partial_message(mid).edit(**kw))
+        return self.msgs[mid]
 
     def get_partial_message(self, mid):
         ch = self

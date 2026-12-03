@@ -23,6 +23,7 @@ from charxbot.llm import LLMClient, Reply, request_stats
 
 class RecordingLLM(FakeLLM):
     async def chat(self, system, messages, **kw):
+        kw.pop("on_delta", None)  # 스트리밍 콜백은 비교 대상이 아니다
         self.kw = kw
         return await super().chat(system, messages, **kw)
 
@@ -243,7 +244,7 @@ def test_request_stats_and_reply_behaves_like_a_string():
     stats = request_stats({"model": "m", "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                            "timings": {"predicted_per_second": 33.3, "prompt_per_second": 800.0}}, "x", 1.234)
     assert stats == {"model": "m", "prompt_tokens": 100, "completion_tokens": 20, "tokens_per_second": 33.3,
-                     "prompt_per_second": 800.0, "seconds": 1.23}
+                     "prompt_per_second": 800.0, "seconds": 1.23, "first_token": None}
     assert request_stats({}, "fallback", 0.5)["model"] == "fallback" and request_stats({"usage": "bad"}, "x", 0)["prompt_tokens"] is None
     r = Reply("안녕", stats)
     assert r == "안녕" and r.strip() == "안녕" and r.stats["prompt_tokens"] == 100 and isinstance(r, str)

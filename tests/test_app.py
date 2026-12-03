@@ -61,6 +61,8 @@ def make_message(guild, channel_id=1, content="", attachments=(), author_id=5, m
     notice = MagicMock()
     notice.id = 4242
     notice.add_reaction = AsyncMock()
+    notice.delete = AsyncMock()  # 생성 중 메시지를 지울 때
+    notice.edit = AsyncMock()
     m.reply = AsyncMock(return_value=notice)
     m.id = next(_MSG_IDS)
     m.notice = notice

@@ -20,7 +20,7 @@ from .config import ROOT, Settings, load_env
 from .duo import DuoManager
 from .llm import LLMClient
 from .chatui import (EDIT_LIMIT, MAX_OPTIONS, EditModal, GreetingView, LoreView, NoteModal, PersonaModal, SettingsModal,
-                     SwipeButton, lore_text, swipe_view)
+                     StopButton, SwipeButton, lore_text, stop_view, stream_preview, swipe_view)
 from .panel import (OPEN_ACTIONS, ConfirmView, ModelSelect, PanelButton, main_guide, model_view, notice_text, panel_extras,
                     panel_view)
 from .status import extract_status
@@ -49,6 +49,7 @@ class Bot(discord.Client):
         self.engine.conf_for = self.bindings.conf  # 채널별 설정(/캐릭터 설정, /캐릭터 로어북)을 엔진이 읽는다
         self._http: aiohttp.ClientSession | None = None
         self._busy: set[int] = set()  # 삭제·재생성 버튼을 처리 중인 채널
+        self.generations: dict[int, asyncio.Task] = {}  # 지금 답변을 만드는 중인 채널의 작업(⏹ 중지로 취소)
         self.locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._last_upload: dict[int, float] = {}
         self.started = time.monotonic()
@@ -315,7 +316,7 @@ class Bot(discord.Client):
     # ---- 생명주기 ----
     async def setup_hook(self) -> None:
         await self.llm.start()
-        self.add_dynamic_items(PanelButton, SwipeButton, ModelSelect)  # 안내 메시지·답변 아래 버튼은 봇을 다시 켜도 동작한다
+        self.add_dynamic_items(PanelButton, SwipeButton, ModelSelect, StopButton)  # 안내 메시지·답변 아래 버튼은 봇을 다시 켜도 동작한다
         try:
             await self.tree.sync()
         except discord.HTTPException as e:  # 명령 등록이 거부돼도 대화 기능은 켜 둔다
@@ -499,21 +500,89 @@ class Bot(discord.Client):
         text = m.content.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "").strip()
         if not text or text.startswith("//"):  # `//`로 시작하면 사람끼리 하는 말이라 캐릭터가 끼지 않는다
             return
-        async with self.locks[m.channel.id]:
-            async with m.channel.typing():
-                reply, error = await self.engine.reply(m.channel.id, char, self.user_name(rec), m.author.display_name, text,
-                                                       speaker_is_owner=m.author.id == rec["owner_id"],
-                                                       note=self.chat_note(rec))
+        cid = m.channel.id
+        async with self.locks[cid]:
+            done, stopped = await self.generate_live(
+                m.channel, m, cid, lambda cb: self.engine.reply(
+                    cid, char, self.user_name(rec), m.author.display_name, text,
+                    speaker_is_owner=m.author.id == rec["owner_id"], note=self.chat_note(rec), on_delta=cb))
+        if stopped:
+            await m.channel.send("⏹ 생성을 멈췄어요.", delete_after=8, allowed_mentions=NO_MENTIONS)
+            return
+        reply, error = done
         if error:
             await m.reply(error, mention_author=False, allowed_mentions=NO_MENTIONS)
             return
-        cid = m.channel.id
         await self.clear_controls(cid)  # 이전 답변의 조작 버튼은 새 답변이 나오면 치운다
         sent = await self.send_reply(m, reply, view=swipe_view(cid, 0, 1))
         if sent:
             self.swipes.set(cid, {
                 "input": {"speaker": m.author.display_name, "text": text, "owner": m.author.id == rec["owner_id"]},
                 "candidates": [reply], "index": 0, "messages": [x.id for x in sent], "controls": sent[-1].id})
+
+    def streaming_on(self, channel_id: int) -> bool:
+        """이 채널에서 글이 실시간으로 보이게 할지: 채널 설정(/캐릭터 스트리밍)이 있으면 그것, 없으면 서버 기본값."""
+        conf = self.bindings.conf(channel_id)
+        return conf["stream"] if isinstance(conf.get("stream"), bool) else self.s.streaming
+
+    async def generate_live(self, channel, reply_to, channel_id: int, work):
+        """답변을 만드는 동안 '생성 중' 메시지(⏹ 중지 버튼)를 보여 주고, 스트리밍이 켜져 있으면 나오는 글을 실시간으로 고쳐 쓴다.
+        work(on_delta)는 모델을 부르는 코루틴을 돌려주는 함수. (work의 결과, 중지됐는지)를 돌려주고, 끝나면 실시간 메시지는 지운다."""
+        text = {"now": ""}
+        stream = self.streaming_on(channel_id)
+        kw = {"view": stop_view(channel_id)}
+        live = await (reply_to.reply("✍️ 생각하는 중…", mention_author=False, allowed_mentions=NO_MENTIONS, **kw)
+                      if reply_to is not None else channel.send("✍️ 생각하는 중…", allowed_mentions=NO_MENTIONS, **kw))
+
+        def on_delta(t: str) -> None:
+            text["now"] = t
+
+        async def ticker() -> None:
+            shown = ""
+            while True:
+                await asyncio.sleep(self.s.stream_interval)
+                if text["now"] and text["now"] != shown:
+                    shown = text["now"]
+                    try:
+                        await live.edit(content=stream_preview(shown))
+                    except discord.HTTPException:
+                        pass
+
+        task = asyncio.create_task(work(on_delta if stream else None))
+        self.generations[channel_id] = task
+        tick = asyncio.create_task(ticker()) if stream else None
+        stopped, result = False, None
+        try:
+            result = await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if task.cancelled() and not (current and current.cancelling()):
+                stopped = True  # ⏹로 멈췄다(봇이 꺼지는 취소는 그대로 올린다)
+            else:
+                raise
+        finally:
+            if tick is not None:
+                tick.cancel()
+            if self.generations.get(channel_id) is task:
+                del self.generations[channel_id]
+            try:
+                await live.delete()
+            except discord.HTTPException:
+                pass
+        return result, stopped
+
+    async def stop_generation(self, interaction: discord.Interaction, channel_id: int) -> None:
+        """실시간 메시지의 ⏹ 중지 버튼: 진행 중인 생성을 취소한다(올린 사람이나 채널 관리 권한)."""
+        rec = self.bindings.get(channel_id)
+        if rec is not None and interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
+            await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 멈출 수 있어요.", ephemeral=True)
+            return
+        task = self.generations.get(channel_id)
+        if task is None or task.done():
+            await interaction.response.send_message("이미 끝났어요.", ephemeral=True)
+            return
+        task.cancel()
+        await interaction.response.defer()
 
     def answer_parts(self, reply: str) -> tuple[list[str], list[discord.Embed]]:
         """답변을 말풍선 조각들과(상태창은 떼어서) 임베드로 나눈다."""
@@ -625,15 +694,22 @@ class Bot(discord.Client):
             self.histories.replace_last(channel_id, state["candidates"][index])  # 모델에게 가는 기록도 고른 후보로 바뀐다
         elif act == "regen":
             inp = state["input"]
-            async with channel.typing():
-                out, error = await self.engine.regenerate(channel_id, char, self.user_name(rec), inp["speaker"], inp["text"],
-                                                          inp["owner"], self.chat_note(rec))
+            done, stopped = await self.generate_live(
+                channel, None, channel_id, lambda cb: self.engine.regenerate(
+                    channel_id, char, self.user_name(rec), inp["speaker"], inp["text"], inp["owner"], self.chat_note(rec), on_delta=cb))
+            if stopped:
+                return None
+            out, error = done
             if error:
                 return error
             self.swipes.add_candidate(channel_id, out)
         elif act == "cont":
-            async with channel.typing():
-                out, error = await self.engine.continue_reply(channel_id, char, self.user_name(rec), self.chat_note(rec))
+            done, stopped = await self.generate_live(
+                channel, None, channel_id, lambda cb: self.engine.continue_reply(
+                    channel_id, char, self.user_name(rec), self.chat_note(rec), on_delta=cb))
+            if stopped:
+                return None
+            out, error = done
             if error:
                 return error
             current = state["candidates"][state["index"]]

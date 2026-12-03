@@ -339,7 +339,7 @@ def stats_text(stats: dict | None) -> str:
     lines = [f"모델: {stats.get('model') or '?'}",
              f"입력(프롬프트) {n(stats.get('prompt_tokens'), ' 토큰')} · 출력 {n(stats.get('completion_tokens'), ' 토큰')}",
              f"생성 속도 {n(stats.get('tokens_per_second'), ' 토큰/초')} · 프롬프트 처리 {n(stats.get('prompt_per_second'), ' 토큰/초')}",
-             f"걸린 시간 {n(stats.get('seconds'), '초')}"]
+             f"걸린 시간 {n(stats.get('seconds'), '초')}" + (f" · 첫 토큰까지 {n(stats.get('first_token'), '초')}" if stats.get('first_token') is not None else "")]
     return "\n".join(lines)
 
 
@@ -461,3 +461,30 @@ class FavoritesView(discord.ui.View):
     async def go_next(self, interaction: discord.Interaction) -> None:
         if await self.allowed(interaction):
             await self.refresh(interaction, self.page + 1)
+
+
+# ---- 생성 중 실시간 메시지의 ⏹ 중지 버튼 ----
+class StopButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:stop:(?P<cid>[0-9]+)"):
+    def __init__(self, channel_id: int) -> None:
+        super().__init__(discord.ui.Button(emoji="⏹️", label="중지", style=discord.ButtonStyle.danger,
+                                           custom_id=f"cx:stop:{channel_id}"))
+        self.channel_id = channel_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match: re.Match):
+        return cls(int(match["cid"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.client.stop_generation(interaction, self.channel_id)
+
+
+def stop_view(channel_id: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(StopButton(channel_id))
+    return view
+
+
+def stream_preview(text: str, limit: int = 1900) -> str:
+    """실시간 메시지에 보일 글: 디스코드 길이 제한 안에서 뒷부분만, 끝에 커서(▌)를 붙인다."""
+    shown = text if len(text) <= limit else "…" + text[-(limit - 1):]
+    return shown + " ▌"
