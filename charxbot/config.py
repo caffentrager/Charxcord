@@ -44,6 +44,7 @@ class Settings:
     lore_scan_messages: int = 4        # 로어북 키워드를 찾을 최근 메시지 수
     # --- 답변 나눠 보내기 ---
     split_reply: bool = True
+    status_embed: bool = True          # 답변 속 상태창([( 이름 | 키: 값 … )])을 임베드로 보여 줄지
     split_max_messages: int = 3
     split_delay_per_char: float = 0.04
     split_delay_max: float = 2.0
@@ -51,8 +52,15 @@ class Settings:
     # --- charx 업로드 ---
     main_channel_ids: frozenset[int] = frozenset()
     max_charx_bytes: int = 20 * 1024 * 1024
+    realm_max_bytes: int = 100 * 1024 * 1024  # RisuRealm에서 받아오는 카드의 크기 제한(디스코드 첨부 제한과 별개)
     max_channels_per_guild: int = 30
     upload_cooldown: float = 60.0      # 같은 사람이 연달아 올릴 수 있는 간격(초)
+    # --- 다수대화(캐릭터끼리 대화) ---
+    duo_main_channel_ids: frozenset[int] = frozenset()
+    duo_turns: int = 10                # 한 번 시작·계속할 때 오가는 말 수
+    duo_delay: float = 4.0             # 말과 말 사이 간격(초). 사람이 읽고 끼어들 틈
+    duo_max_tokens: int = 500          # 한 번 말할 때 최대 토큰(대화가 길어지는 걸 막는다)
+    duo_max_running: int = 2           # 동시에 진행할 수 있는 대화 수(모델 서버 보호)
     # --- 기타 ---
     main_prompt_file: Path = ROOT / "main_prompt.md"  # 모든 캐릭터에 공통으로 앞에 붙는 문체·규칙 지시(없으면 기본 지시)
     lore_position: str = "end"         # 로어북 위치: end=대화 끝 system 메시지(Risu 방식), system=맨 앞 system에 합침
@@ -83,14 +91,21 @@ class Settings:
             lore_char_budget=num("LORE_CHAR_BUDGET", d.lore_char_budget, int),
             lore_scan_messages=num("LORE_SCAN_MESSAGES", d.lore_scan_messages, int),
             split_reply=e.get("SPLIT_REPLY", "1") != "0",
+            status_embed=e.get("STATUS_EMBED", "1") != "0",
             split_max_messages=num("SPLIT_MAX_MESSAGES", d.split_max_messages, int),
             split_delay_per_char=num("SPLIT_DELAY_PER_CHAR", d.split_delay_per_char, float),
             split_delay_max=num("SPLIT_DELAY_MAX", d.split_delay_max, float),
             split_max_total_chars=num("SPLIT_MAX_TOTAL_CHARS", d.split_max_total_chars, int),
             main_channel_ids=_ids(e.get("MAIN_CHANNEL_IDS", "")),
             max_charx_bytes=num("MAX_CHARX_BYTES", d.max_charx_bytes, int),
+            realm_max_bytes=num("REALM_MAX_BYTES", d.realm_max_bytes, int),
             max_channels_per_guild=num("MAX_CHANNELS_PER_GUILD", d.max_channels_per_guild, int),
             upload_cooldown=num("UPLOAD_COOLDOWN", d.upload_cooldown, float),
+            duo_main_channel_ids=_ids(e.get("DUO_MAIN_CHANNEL_IDS", "")),
+            duo_turns=num("DUO_TURNS", d.duo_turns, int),
+            duo_delay=num("DUO_DELAY", d.duo_delay, float),
+            duo_max_tokens=num("DUO_MAX_TOKENS", d.duo_max_tokens, int),
+            duo_max_running=num("DUO_MAX_RUNNING", d.duo_max_running, int),
             main_prompt_file=Path(e["MAIN_PROMPT_FILE"]) if e.get("MAIN_PROMPT_FILE") else d.main_prompt_file,
             lore_position="system" if e.get("LORE_POSITION", "end").strip().lower() == "system" else "end",
             llm_log=e.get("LLM_LOG", "0") == "1",

@@ -155,3 +155,9 @@ def test_lore_recursive_scanning_pulls_in_entries_triggered_by_other_entries():
 def test_est_tokens_counts_korean_heavier_than_english():
     assert prompt.est_tokens("a" * 400) == 100
     assert prompt.est_tokens("가" * 130) == 100
+
+
+def test_img_tags_are_stripped_and_make_lore_entries_ineligible():
+    from charxbot.textutil import has_asset_tags, strip_asset_tags
+    assert strip_asset_tags('<img src="Min_Homewear_suspicious">\n\n본문') == "본문"
+    assert has_asset_tags('말할 때 <img src="x_happy"> 를 붙여라') and not has_asset_tags("1 < 2 > 0 이다")

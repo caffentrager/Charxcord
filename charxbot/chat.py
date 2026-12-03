@@ -49,9 +49,9 @@ class ChatEngine:
         return prompt.build_dynamic(c, owner, scan_text, self.s.lore_char_budget,
                                     time_context() if self.s.inject_time else "")
 
-    def system_prompt(self, c: Character, owner: str, scan_text: str, multi_user: bool = False) -> str:
+    def system_prompt(self, c: Character, owner: str, scan_text: str, multi_user: bool = False, note: str = "") -> str:
         """맨 앞 system. LORE_POSITION=system이면 로어북도 여기에 붙고, end(기본)이면 대화 끝 system 메시지로 따로 간다."""
-        persona = prompt.build_persona(c, owner, self.s.persona_char_budget, self.main_prompt(), multi_user)
+        persona = prompt.build_persona(c, owner, self.s.persona_char_budget, self.main_prompt(), multi_user, note)
         extra = self.dynamic_prompt(c, owner, scan_text) if self.s.lore_position == "system" else ""
         return "\n\n".join(p for p in (persona, extra) if p)
 
@@ -68,15 +68,15 @@ class ChatEngine:
             text = ""
         return strip_asset_tags(text) or f"…{c.name}이(가) 당신을 바라봅니다."
 
-    def build_request(self, channel_id: int, c: Character, owner: str, speaker: str, text: str,
-                      speaker_is_owner: bool = False) -> tuple[str, str, list[dict], str]:
+    def build_request(self, channel_id: int | str, c: Character, owner: str, speaker: str, text: str,
+                      speaker_is_owner: bool = False, note: str = "") -> tuple[str, str, list[dict], str]:
         """모델에 보낼 요청을 조립한다(호출은 하지 않는다). (기억에 저장할 사용자 턴, system, messages, 마지막 user 내용)."""
         user_turn = format_user_turn(speaker, truncate(text, self.s.max_input_chars), labeled=not speaker_is_owner)
         hist = self.histories.get(channel_id)
         multi = not speaker_is_owner or any(m["content"].startswith(SPEAKER_PREFIX) for m in hist)
         depth = c.lore_scan_depth or self.s.lore_scan_messages  # 카드가 정한 스캔 깊이가 우선
         scan = "\n".join([*(m["content"] for m in hist[-depth:]), text])
-        system = self.system_prompt(c, owner, scan, multi)
+        system = self.system_prompt(c, owner, scan, multi, note)
         post = prompt.post_history(c, owner)
         sent = f"{user_turn}\n\n(캐릭터 지침: {post})" if post else user_turn
         messages = [*fit_history(hist, self.s.history_char_budget), {"role": "user", "content": sent}]
@@ -87,23 +87,24 @@ class ChatEngine:
                 messages.append({"role": "system", "content": lore})
         return user_turn, system, messages, sent
 
-    async def reply(self, channel_id: int, c: Character, owner: str, speaker: str,
-                    text: str, speaker_is_owner: bool = False) -> tuple[str | None, str | None]:
+    async def reply(self, channel_id: int | str, c: Character, owner: str, speaker: str,
+                    text: str, speaker_is_owner: bool = False, note: str = "",
+                    max_tokens: int | None = None) -> tuple[str | None, str | None]:
         """(답변, None) 또는 (None, 사용자에게 보여줄 오류 안내). 성공하면 이번 주고받음을 기억에 저장한다.
 
         채널을 만든 사람({{user}})의 말은 표시 없이 그대로 보내고, 다른 사람의 말에만 `(말하는 사람: 이름)`을 붙인다.
         다른 사람이 한 번이라도 말했으면 그때부터 프롬프트에 화자 표시 안내를 넣는다."""
-        user_turn, system, messages, sent = self.build_request(channel_id, c, owner, speaker, text, speaker_is_owner)
+        user_turn, system, messages, sent = self.build_request(channel_id, c, owner, speaker, text, speaker_is_owner, note)
         hist = self.histories.get(channel_id)
         try:
-            out = await self._ask(system, messages)
+            out = await self._ask(system, messages, max_tokens)
         except LLMHTTPError as e:
             log.warning("LLM HTTP 오류: %s", e)
             if e.context_overflow and hist:
                 self.histories.delete(channel_id)  # 기억이 너무 길면 비우고 현재 메시지만으로 한 번 더 시도
                 try:
                     tail = [m for m in messages[-1:] if m["role"] == "system"]  # 끝에 붙은 로어북은 유지
-                    out = await self._ask(system, [{"role": "user", "content": sent}, *tail])
+                    out = await self._ask(system, [{"role": "user", "content": sent}, *tail], max_tokens)
                 except (LLMHTTPError, aiohttp.ClientError, asyncio.TimeoutError) as e2:
                     log.warning("재시도도 실패: %r", e2)
                     return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요."
@@ -120,5 +121,7 @@ class ChatEngine:
         self.histories.append(channel_id, {"role": "user", "content": user_turn}, {"role": "assistant", "content": out})
         return out, None
 
-    async def _ask(self, system: str, messages: list[dict]) -> str:
+    async def _ask(self, system: str, messages: list[dict], max_tokens: int | None = None) -> str:
+        if max_tokens:
+            return await self.llm.chat(system, messages, max_tokens=max_tokens)
         return await self.llm.chat(system, messages)

@@ -15,13 +15,18 @@ from . import charx
 from .charx import Character, CharxError
 from .chat import ChatEngine
 from .commands import register_commands
+from . import realm
 from .config import ROOT, Settings, load_env
+from .duo import DuoManager
 from .llm import LLMClient
+from .panel import ConfirmView, PanelButton, notice_text, panel_view
+from .status import extract_status
 from .store import Bindings, HistoryStore, Library
 from .textutil import channel_name, chunk, sanitize_name, split_reply
 
 log = logging.getLogger("charxbot")
 NO_MENTIONS = discord.AllowedMentions.none()  # 모델이 @everyone 등을 만들어도 핑이 가지 않게
+DELETE_EMOJI = "❌"  # 메인 채널의 안내 메시지에 달리고, 누르면 만든 채널이 지워진다
 
 
 class Bot(discord.Client):
@@ -35,6 +40,9 @@ class Bot(discord.Client):
         self.bindings = Bindings(settings.data_dir)
         self.histories = HistoryStore(settings.data_dir, settings.history_turns * 2)
         self.engine = ChatEngine(settings, self.llm, self.histories)
+        self.duo = DuoManager(self)
+        self._http: aiohttp.ClientSession | None = None
+        self._busy: set[int] = set()  # 삭제·재생성 버튼을 처리 중인 채널
         self.locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._last_upload: dict[int, float] = {}
         self.started = time.monotonic()
@@ -46,39 +54,216 @@ class Bot(discord.Client):
         """charx를 올리는 메인 채널: .env의 MAIN_CHANNEL_IDS + /메인채널 설정으로 추가한 채널."""
         return set(self.s.main_channel_ids) | self.bindings.main_channels()
 
+    def duo_main_channels(self) -> set[int]:
+        """다수대화 메인 채널: 여기에 charx를 두 장 올리면 두 캐릭터가 대화하는 채널이 만들어진다."""
+        return set(self.s.duo_main_channel_ids) | self.bindings.duo_main_channels()
+
     def character_of(self, channel_id: int) -> tuple[dict, Character] | None:
         rec = self.bindings.get(channel_id)
         char = self.library.get(rec["character"]) if rec else None
         return (rec, char) if rec and char else None
 
-    def forget_channel(self, channel_id: int) -> None:
-        """채널이 지워졌을 때 연결과 대화 기억을 정리하고, 아무도 안 쓰는 캐릭터 파일도 지운다."""
+    def forget_channel(self, channel_id: int) -> dict | None:
+        """채널이 지워졌을 때 연결과 대화 기억을 정리하고, 아무도 안 쓰는 캐릭터 파일도 지운다. 지운 연결 기록을 돌려준다."""
         rec = self.bindings.unbind(channel_id)
         self.histories.delete(channel_id)
         if rec and not self.bindings.uses(rec["character"]):
             self.library.remove(rec["character"])
+        return rec
+
+    async def remove_character_channel(self, channel_id: int, reason: str, channel=None) -> bool:
+        """캐릭터 채널을 지운다: 연결·기억 정리, 디스코드 채널 삭제, 메인 채널의 안내 메시지에 '삭제됨' 표시."""
+        got = self.character_of(channel_id)
+        name = got[1].name if got else "캐릭터"
+        rec = self.forget_channel(channel_id)
+        if rec is None:
+            return False
+        channel = channel or self.get_channel(channel_id)
+        if channel is not None:
+            try:
+                await channel.delete(reason=reason)
+            except discord.HTTPException as e:
+                log.warning("채널 삭제 실패: %s", e)
+        await self.mark_notice(rec, f"~~**{name}** 채널을 만들었어요~~ · 채널이 삭제됐어요.")
+        await self.delete_sources(rec)
+        return True
+
+    async def delete_sources(self, rec: dict) -> None:
+        """채널을 만든 업로드 메시지(받은 charx)를 메인 채널에서 지운다. 같은 메시지로 만든 다른 채널이 남아 있으면 남겨 둔다.
+        메시지 관리 권한이 없으면 지우지 못하고 로그만 남긴다."""
+        for chan, mid in rec.get("sources", []):
+            if self.bindings.source_in_use(mid):
+                continue
+            try:
+                await self.get_partial_messageable(chan).get_partial_message(mid).delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as e:
+                log.info("업로드 메시지를 지우지 못했어요(메시지 관리 권한 확인): %s", e)
+
+    async def mark_notice(self, rec: dict, text: str) -> None:
+        """메인 채널의 '채널을 만들었어요' 안내 메시지를 지운다. 지우지 못하면(메시지 관리 권한 없음) 글을 text로 고치고 버튼·반응을 뗀다."""
+        mid, cid = rec.get("notice_message"), rec.get("notice_channel")
+        if not mid or not cid:
+            return
+        msg = self.get_partial_messageable(cid).get_partial_message(mid)
+        try:
+            await msg.delete()
+            return
+        except discord.NotFound:
+            return
+        except discord.HTTPException as e:
+            log.info("안내 메시지를 지우지 못해 글만 고쳐요(메시지 관리 권한 확인): %s", e)
+        try:
+            await msg.edit(content=text, view=None)
+            await msg.clear_reactions()
+        except discord.HTTPException as e:
+            log.info("안내 메시지 정리 실패(무시): %s", e)
+
+    async def refresh_notice(self, rec: dict, text: str, view) -> None:
+        """메인 채널의 안내 메시지를 새 내용과 버튼으로 바꾼다(삭제 후 재생성에서 새 채널을 가리키게)."""
+        mid, cid = rec.get("notice_message"), rec.get("notice_channel")
+        if not mid or not cid:
+            return
+        try:
+            await self.get_partial_messageable(cid).get_partial_message(mid).edit(content=text, view=view)
+        except discord.HTTPException as e:
+            log.info("안내 메시지를 고치지 못했어요(무시): %s", e)
+
+    # ---- 안내 메시지 버튼: 삭제 / 삭제 후 재생성 ----
+    async def panel_click(self, interaction: discord.Interaction, act: str, kind: str, channel_id: int) -> None:
+        rec = self.bindings.get(channel_id)
+        if rec is None:
+            await interaction.response.send_message("이미 지워진 채널이에요.", ephemeral=True)
+            return
+        if interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
+            await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
+            return
+        got = self.character_of(channel_id)
+        name = got[1].name if got else "캐릭터"
+        if act == "del":
+            ask = f"**{name}** 채널과 대화 기록을 지울까요? 올린 charx 메시지와 이 안내 메시지도 함께 지워져요."
+        else:
+            ask = (f"**{name}** 채널을 지우고 같은 캐릭터로 새 채널을 만들까요? 지금까지의 대화는 사라지고 첫 인사부터 다시 시작해요. "
+                   "올린 charx 메시지는 그대로 남아요.")
+
+        async def go(i: discord.Interaction) -> None:
+            if channel_id in self._busy:  # 같은 채널에 대한 요청이 겹치지 않게
+                await i.response.send_message("이미 처리 중이에요.", ephemeral=True)
+                return
+            self._busy.add(channel_id)
+            try:
+                await i.response.edit_message(content="처리 중…", view=None)
+                if act == "del":
+                    await self.remove_character_channel(channel_id, f"버튼으로 삭제: {i.user}")
+                    result = "삭제했어요."
+                else:
+                    new = await self.recreate_character_channel(channel_id, i.guild, f"버튼으로 재생성: {i.user}")
+                    result = (f"새 채널을 만들었어요: {new.mention}" if new
+                              else "다시 만들지 못했어요. 봇의 권한과 서버의 채널 수 제한을 확인해 주세요.")
+                await i.edit_original_response(content=result)
+            except discord.HTTPException:
+                log.exception("버튼 처리 실패")
+            finally:
+                self._busy.discard(channel_id)
+
+        await interaction.response.send_message(ask, view=ConfirmView(interaction.user.id, go), ephemeral=True)
+
+    async def recreate_character_channel(self, channel_id: int, guild: discord.Guild | None, reason: str):
+        """같은 캐릭터로 새 채널을 만들고 옛 채널을 지운다. 대화 기록은 비우고 첫 인사부터 시작한다.
+        올린 사람과 메인 채널의 업로드·안내 메시지 기록은 새 채널로 이어서, 안내 메시지는 새 채널을 가리키게 고친다."""
+        got = self.character_of(channel_id)
+        if got is None or guild is None or not guild.me.guild_permissions.manage_channels:
+            return None
+        rec, char = got
+        old = self.get_channel(channel_id)
+        existing = {ch.name for ch in guild.text_channels if ch.id != channel_id}  # 옛 채널은 곧 지워지니 이름을 다시 쓸 수 있다
+        base, name, n = channel_name(char.name), channel_name(char.name), 2
+        while name in existing:
+            name, n = f"{base}-{n}", n + 1
+        opening = await self.engine.opening(char, rec["owner_name"])
+        try:
+            new = await guild.create_text_channel(
+                name, category=getattr(old, "category", None), topic=f"{char.name} · 올린 사람: {rec['owner_name']}"[:1000],
+                reason=reason)
+        except discord.HTTPException as e:
+            log.warning("재생성 채널 만들기 실패: %s", e)
+            return None
+        moved = self.bindings.move(channel_id, new.id)
+        self.histories.delete(channel_id)
+        if old is not None:
+            try:
+                await old.delete(reason=reason)
+            except discord.HTTPException as e:
+                log.warning("옛 채널 삭제 실패: %s", e)
+        try:
+            await self.post_opening(new, rec["character"], opening)
+        except discord.HTTPException:
+            log.exception("첫 인사 전송 실패")
+        await self.refresh_notice(moved or rec, notice_text(char.name, new), panel_view("c", new.id))
+        return new
 
     # ---- 생명주기 ----
     async def setup_hook(self) -> None:
         await self.llm.start()
+        self.add_dynamic_items(PanelButton)  # 안내 메시지의 버튼은 봇을 다시 켜도 동작한다
         try:
             await self.tree.sync()
         except discord.HTTPException as e:  # 명령 등록이 거부돼도 대화 기능은 켜 둔다
             log.error("슬래시 명령 동기화 실패(대화는 계속 동작): %s", e)
 
     async def close(self) -> None:
+        self.duo.close()
+        if self._http is not None and not self._http.closed:
+            await self._http.close()
         await self.llm.close()
         await super().close()
 
     async def on_ready(self) -> None:
-        log.info("로그인: %s (id=%s) · 메인 채널 %d개 · 캐릭터 채널 %d개",
-                 self.user, self.user.id, len(self.main_channels()), len(self.bindings.data["channels"]))
+        log.info("로그인: %s (id=%s) · 메인 채널 %d개 · 다수대화 메인 %d개 · 캐릭터 채널 %d개 · 대화 채널 %d개",
+                 self.user, self.user.id, len(self.main_channels()), len(self.duo_main_channels()),
+                 len(self.bindings.data["channels"]), len(self.bindings.data["duos"]))
 
     async def on_guild_channel_delete(self, channel) -> None:
-        if self.bindings.get(channel.id):
-            self.forget_channel(channel.id)
+        if self.bindings.get(channel.id):  # 누가 직접 지운 경우. 봇이 지운 경우는 이미 정리돼서 여기 오지 않는다
+            got = self.character_of(channel.id)
+            rec = self.forget_channel(channel.id)
+            if rec:
+                await self.mark_notice(rec, f"~~**{got[1].name if got else '캐릭터'}** 채널을 만들었어요~~ · 채널이 삭제됐어요.")
+                await self.delete_sources(rec)
+        if self.bindings.get_duo(channel.id):
+            label = self.duo.label(self.bindings.get_duo(channel.id))
+            rec = self.duo.forget(channel.id)
+            if rec:
+                await self.mark_notice(rec, f"~~**{label}** 대화 채널을 만들었어요~~ · 채널이 삭제됐어요.")
+                await self.delete_sources(rec)
         if channel.id in self.bindings.main_channels():
             self.bindings.remove_main(channel.id)
+        if channel.id in self.bindings.duo_main_channels():
+            self.bindings.remove_duo_main(channel.id)
+
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        """메인 채널의 '채널을 만들었어요' 메시지에 ❌를 누르면 그 채널을 지운다(올린 사람 또는 채널 관리 권한)."""
+        if payload.user_id == getattr(self.user, "id", None) or str(payload.emoji) != DELETE_EMOJI:
+            return
+        found = self.bindings.find_by_notice(payload.message_id)
+        if found is None:
+            return
+        channel_id, rec = found
+        member = payload.member
+        if payload.user_id != rec.get("owner_id") and not (member and member.guild_permissions.manage_channels):
+            try:  # 권한 없는 사람의 ❌는 되돌린다(메시지 관리 권한이 없으면 그대로 둔다)
+                msg = self.get_partial_messageable(payload.channel_id).get_partial_message(payload.message_id)
+                await msg.remove_reaction(payload.emoji, discord.Object(id=payload.user_id))
+            except (discord.HTTPException, AttributeError):
+                pass
+            return
+        who = member or payload.user_id
+        reason = f"메인 채널 ❌ 삭제: {who}"
+        if self.bindings.get_duo(channel_id):
+            await self.duo.remove(channel_id, reason)
+        else:
+            await self.remove_character_channel(channel_id, reason)
 
     # ---- 메시지 ----
     async def on_message(self, m: discord.Message) -> None:
@@ -87,12 +272,21 @@ class Bot(discord.Client):
         try:
             if self.bindings.get(m.channel.id):
                 await self.handle_chat(m)
-            elif m.channel.id in self.main_channels():
-                files = [a for a in m.attachments if a.filename.lower().endswith(".charx")]
-                if files:
-                    await self.handle_upload(m, files[0])
+            elif self.bindings.get_duo(m.channel.id):
+                await self.duo.handle_message(m)
+            elif m.channel.id in self.duo_main_channels():
+                sources = self.card_sources(m)
+                if sources:
+                    await self.duo.handle_upload(m, sources)
                 elif self.user in m.mentions:
-                    await m.reply("`.charx` 파일을 이 채널에 올리면 캐릭터 이름으로 새 채널을 만들어 드려요.",
+                    await m.reply("`.charx` 파일 두 장(또는 RisuRealm 캐릭터 주소)을 이 채널에 올리면 두 캐릭터가 서로 대화하는 새 채널을 만들어 드려요.",
+                                  mention_author=False, allowed_mentions=NO_MENTIONS)
+            elif m.channel.id in self.main_channels():
+                sources = self.card_sources(m)
+                if sources:
+                    await self.handle_upload(m, sources[0])
+                elif self.user in m.mentions:
+                    await m.reply("`.charx` 파일(또는 RisuRealm 캐릭터 주소)을 이 채널에 올리면 캐릭터 이름으로 새 채널을 만들어 드려요.",
                                   mention_author=False, allowed_mentions=NO_MENTIONS)
         except Exception:  # noqa: BLE001  한 메시지의 오류가 봇 전체를 멈추지 않게
             log.exception("메시지 처리 중 오류")
@@ -102,11 +296,23 @@ class Bot(discord.Client):
             except discord.HTTPException:
                 pass
 
-    async def handle_upload(self, m: discord.Message, att: discord.Attachment) -> None:
+    def card_sources(self, m: discord.Message) -> list:
+        """메시지에서 카드를 가져올 곳: 첨부된 .charx 파일, 그리고 본문에 붙여 넣은 RisuRealm 캐릭터 주소(디스코드 용량 제한을 피하는 길)."""
+        files = [a for a in m.attachments if a.filename.lower().endswith(".charx")]
+        ids = realm.find_ids(m.content)
+        return [*files, *(realm.RealmSource(i, self.http_session, self.s.realm_max_bytes) for i in ids)]
+
+    async def http_session(self) -> aiohttp.ClientSession:
+        """Realm 같은 외부 내려받기용 세션(모델 서버용 세션과 분리). 처음 쓸 때 만든다."""
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession()
+        return self._http
+
+    async def handle_upload(self, m: discord.Message, att) -> None:
         s = self.s
 
-        async def say(text: str) -> None:
-            await m.reply(text, mention_author=False, allowed_mentions=NO_MENTIONS)
+        async def say(text: str, **kw):
+            return await m.reply(text, mention_author=False, allowed_mentions=NO_MENTIONS, **kw)
 
         wait = s.upload_cooldown - (time.monotonic() - self._last_upload.get(m.author.id, -1e9))
         if wait > 0:
@@ -143,21 +349,34 @@ class Bot(discord.Client):
                 return await say("채널을 만들지 못했어요. 봇의 권한과 서버의 채널 수 제한을 확인해 주세요.")
             cid = self.library.add(raw, parsed)
             self.bindings.bind(channel.id, cid, m.author.id, owner, m.guild.id)
+            self.bindings.add_source(channel.id, m.channel.id, m.id)
             try:
                 await self.post_opening(channel, cid, opening)
             except discord.HTTPException:
                 log.exception("첫 인사 전송 실패")
-        await say(f"**{c.name}** 채널을 만들었어요: {channel.mention}")
+        notice = await say(notice_text(c.name, channel), view=panel_view("c", channel.id))
+        self.bindings.set_notice(channel.id, m.channel.id, notice.id)  # 삭제·재생성 때 이 메시지를 지우거나 고친다
 
     async def post_opening(self, channel: discord.abc.Messageable, character_id: str, opening: str) -> None:
         """첫 인사를 올리고 대화 기억의 시작으로 저장한다. 대표 이미지가 있으면 첫 메시지에 붙인다."""
         self.histories.reset(channel.id, {"role": "assistant", "content": opening})
         avatar = self.library.avatar(character_id)
-        for i, piece in enumerate(chunk(opening)):
+        text, embeds = self.split_status(opening)
+        pieces = chunk(text)
+        if not pieces and embeds:  # 첫 인사가 상태창뿐이면 임베드만 보낸다
+            await channel.send(embeds=embeds, file=discord.File(avatar) if avatar else discord.utils.MISSING,
+                               allowed_mentions=NO_MENTIONS)
+            return
+        for i, piece in enumerate(pieces):
+            extra = {"embeds": embeds} if i == len(pieces) - 1 and embeds else {}
             if i == 0 and avatar:
-                await channel.send(piece, file=discord.File(avatar), allowed_mentions=NO_MENTIONS)
+                await channel.send(piece, file=discord.File(avatar), allowed_mentions=NO_MENTIONS, **extra)
             else:
-                await channel.send(piece, allowed_mentions=NO_MENTIONS)
+                await channel.send(piece, allowed_mentions=NO_MENTIONS, **extra)
+
+    def split_status(self, text: str) -> tuple[str, list[discord.Embed]]:
+        """답변에서 상태창을 떼어 임베드로 만든다(STATUS_EMBED=0이면 그대로). 대화 기억에는 원문이 남는다."""
+        return extract_status(text) if self.s.status_embed else (text, [])
 
     async def handle_chat(self, m: discord.Message) -> None:
         got = self.character_of(m.channel.id)
@@ -177,16 +396,19 @@ class Bot(discord.Client):
         await self.send_reply(m, reply)
 
     async def send_reply(self, m: discord.Message, reply: str) -> None:
-        first = True
-        for part in split_reply(reply, self.s):
-            for piece in chunk(part):
-                if first:
-                    await m.reply(piece, mention_author=False, allowed_mentions=NO_MENTIONS)
-                    first = False
-                    continue
-                async with m.channel.typing():  # 채팅처럼 다음 말풍선 전에 잠깐 '입력 중'을 보여 준다.
-                    await asyncio.sleep(min(self.s.split_delay_max, 0.4 + self.s.split_delay_per_char * len(piece)))
-                await m.channel.send(piece, allowed_mentions=NO_MENTIONS)
+        text, embeds = self.split_status(reply)  # 상태창은 임베드로 마지막 말풍선에 붙인다
+        pieces = [piece for part in split_reply(text, self.s) if part for piece in chunk(part)] if text else []
+        if not pieces:
+            await m.reply(embeds=embeds, mention_author=False, allowed_mentions=NO_MENTIONS)
+            return
+        for i, piece in enumerate(pieces):
+            extra = {"embeds": embeds} if i == len(pieces) - 1 and embeds else {}
+            if i == 0:
+                await m.reply(piece, mention_author=False, allowed_mentions=NO_MENTIONS, **extra)
+                continue
+            async with m.channel.typing():  # 채팅처럼 다음 말풍선 전에 잠깐 '입력 중'을 보여 준다.
+                await asyncio.sleep(min(self.s.split_delay_max, 0.4 + self.s.split_delay_per_char * len(piece)))
+            await m.channel.send(piece, allowed_mentions=NO_MENTIONS, **extra)
 
     # ---- /상태 ----
     async def status_lines(self) -> list[str]:
@@ -211,7 +433,8 @@ class Bot(discord.Client):
             lines.append("모델 서버: 연결할 수 없음")
         lines.append(f"모델: {self.s.llm_model}")
         lines.append(f"봇 가동 시간: {up // 3600}시간 {up % 3600 // 60}분")
-        lines.append(f"캐릭터 채널: {len(self.bindings.data['channels'])}개")
+        lines.append(f"캐릭터 채널: {len(self.bindings.data['channels'])}개 · 대화 채널: {len(self.bindings.data['duos'])}개"
+                     f" (진행 중 {sum(1 for c in self.bindings.data['duos'] if self.duo.running(int(c)))}개)")
         return lines
 
 

@@ -51,13 +51,16 @@ SPEAKER_PREFIX = "(말하는 사람:"
 _ASSET_TAG = re.compile(r"<[\w가-힣.-]{1,40}\|[^<>\n|]{1,40}>")
 
 
+_IMG_TAG = re.compile(r"<img\b[^<>\n]{0,200}>", re.I)  # `<img src="이름_감정">` 형식의 이미지 표식(카드마다 다르다)
+
+
 def has_asset_tags(text: str) -> bool:
-    return bool(_ASSET_TAG.search(text))
+    return bool(_ASSET_TAG.search(text) or _IMG_TAG.search(text))
 
 
 def strip_asset_tags(text: str) -> str:
-    """Risu의 감정 이미지 표식(`<이름|감정>`)을 지운다. 디스코드에서는 글자 그대로 보여서 읽기만 불편하다."""
-    return _ASSET_TAG.sub("", text).strip()
+    """Risu의 감정 이미지 표식(`<이름|감정>`, `<img src="...">`)을 지운다. 디스코드에서는 글자 그대로 보여서 읽기만 불편하다."""
+    return _IMG_TAG.sub("", _ASSET_TAG.sub("", text)).strip()
 
 
 def truncate(text: str, limit: int) -> str:

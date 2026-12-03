@@ -50,11 +50,13 @@ def _fit(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
-def build_persona(c: Character, user_name: str, budget: int, main_prompt: str = "", multi_user: bool = False) -> str:
+def build_persona(c: Character, user_name: str, budget: int, main_prompt: str = "", multi_user: bool = False,
+                  extra: str = "") -> str:
     """카드 내용으로 만든 고정 프롬프트. 글자 수 예산을 넘으면 예시 대화부터 빼고, 그래도 넘으면 본문을 자른다.
 
     main_prompt: 모든 캐릭터에 공통인 문체·규칙 지시(없으면 DEFAULT_RP_PROMPT). 카드의 system_prompt가 있으면 그것이 우선한다.
-    multi_user: 채널을 만든 사람 말고 다른 사람도 말하고 있을 때만 화자 표시 안내를 붙인다."""
+    multi_user: 채널을 만든 사람 말고 다른 사람도 말하고 있을 때만 화자 표시 안내를 붙인다.
+    extra: 맨 끝에 덧붙일 안내(캐릭터끼리 대화할 때의 상황 설명 등)."""
     def m(t: str) -> str:
         return apply_macros(t, c.name, user_name)
 
@@ -72,7 +74,7 @@ def build_persona(c: Character, user_name: str, budget: int, main_prompt: str = 
         block = f"\n\n[대화 예시]\n{ex}"
         if len(text) + len(block) <= budget:
             text += block
-    return text + ("\n\n" + m(CHANNEL_NOTE) if multi_user else "")
+    return text + ("\n\n" + m(CHANNEL_NOTE) if multi_user else "") + ("\n\n" + m(extra) if extra else "")
 
 
 def _hit(keys: list[str], hay: str, hay_lower: str, case: bool, regex: bool = False) -> bool:

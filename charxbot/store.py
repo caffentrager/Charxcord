@@ -87,6 +87,8 @@ class Bindings:
         self.data = data if isinstance(data, dict) else {}
         self.data.setdefault("main", [])
         self.data.setdefault("channels", {})
+        self.data.setdefault("duo_main", [])
+        self.data.setdefault("duos", {})
 
     def save(self) -> None:
         write_json(self.path, self.data)
@@ -103,6 +105,42 @@ class Bindings:
         self.data["main"] = sorted(set(self.data["main"]) - {channel_id})
         self.save()
 
+    # --- 다수대화 메인 채널 / 대화 채널(캐릭터 두 명이 서로 대화) ---
+    def duo_main_channels(self) -> set[int]:
+        return set(self.data["duo_main"])
+
+    def add_duo_main(self, channel_id: int) -> None:
+        self.data["duo_main"] = sorted(set(self.data["duo_main"]) | {channel_id})
+        self.save()
+
+    def remove_duo_main(self, channel_id: int) -> None:
+        self.data["duo_main"] = sorted(set(self.data["duo_main"]) - {channel_id})
+        self.save()
+
+    def get_duo(self, channel_id: int) -> dict | None:
+        return self.data["duos"].get(str(channel_id))
+
+    def bind_duo(self, channel_id: int, a: str, b: str, owner_id: int, owner_name: str, guild_id: int) -> dict:
+        """a, b는 캐릭터 ID. next는 다음에 말할 쪽("a"/"b"), last_line은 방금 나온 말, turns는 지금까지 오간 말 수."""
+        rec = {"a": a, "b": b, "owner_id": owner_id, "owner_name": owner_name, "guild_id": guild_id,
+               "next": "b", "last_line": "", "turns": 0,
+               "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+        self.data["duos"][str(channel_id)] = rec
+        self.save()
+        return rec
+
+    def update_duo(self, channel_id: int, **fields) -> None:
+        rec = self.get_duo(channel_id)
+        if rec is not None:
+            rec.update(fields)
+            self.save()
+
+    def unbind_duo(self, channel_id: int) -> dict | None:
+        rec = self.data["duos"].pop(str(channel_id), None)
+        if rec is not None:
+            self.save()
+        return rec
+
     # --- 캐릭터 채널 ---
     def get(self, channel_id: int) -> dict | None:
         return self.data["channels"].get(str(channel_id))
@@ -114,17 +152,55 @@ class Bindings:
         self.save()
         return rec
 
+    def set_notice(self, channel_id: int, notice_channel_id: int, message_id: int) -> None:
+        """메인 채널에 올린 '채널을 만들었어요' 메시지를 이 캐릭터 채널과 연결한다(그 메시지의 ❌로 채널을 지운다)."""
+        rec = self.data["channels"].get(str(channel_id)) or self.data["duos"].get(str(channel_id))
+        if rec is not None:
+            rec["notice_channel"], rec["notice_message"] = notice_channel_id, message_id
+            self.save()
+
+    def add_source(self, channel_id: int, source_channel_id: int, message_id: int) -> None:
+        """이 채널을 만든 업로드 메시지(charx 파일이나 Realm 주소를 올린 메시지)를 기록한다. 채널이 지워질 때 같이 지운다."""
+        rec = self.data["channels"].get(str(channel_id)) or self.data["duos"].get(str(channel_id))
+        if rec is not None:
+            src = [source_channel_id, message_id]
+            if src not in rec.setdefault("sources", []):
+                rec["sources"].append(src)
+                self.save()
+
+    def source_in_use(self, message_id: int) -> bool:
+        """다른 채널도 같은 업로드 메시지에서 만들어졌으면 True(한 메시지에 카드 여러 장을 올린 경우)."""
+        return any(s[1] == message_id for t in ("channels", "duos") for r in self.data[t].values() for s in r.get("sources", []))
+
+    def find_by_notice(self, message_id: int) -> tuple[int, dict] | None:
+        for table in ("channels", "duos"):
+            for cid, rec in self.data[table].items():
+                if rec.get("notice_message") == message_id:
+                    return int(cid), rec
+        return None
+
     def unbind(self, channel_id: int) -> dict | None:
         rec = self.data["channels"].pop(str(channel_id), None)
         if rec is not None:
             self.save()
         return rec
 
+    def move(self, old_id: int, new_id: int) -> dict | None:
+        """캐릭터 채널의 연결을 새 채널 ID로 옮긴다(삭제 후 재생성). 올린 사람, 업로드·안내 메시지 기록은 그대로 이어진다."""
+        rec = self.data["channels"].pop(str(old_id), None)
+        if rec is None:
+            return None
+        rec["created"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        self.data["channels"][str(new_id)] = rec
+        self.save()
+        return rec
+
     def count_in_guild(self, guild_id: int) -> int:
-        return sum(1 for r in self.data["channels"].values() if r.get("guild_id") == guild_id)
+        return sum(1 for t in ("channels", "duos") for r in self.data[t].values() if r.get("guild_id") == guild_id)
 
     def uses(self, character_id: str) -> bool:
-        return any(r.get("character") == character_id for r in self.data["channels"].values())
+        return (any(r.get("character") == character_id for r in self.data["channels"].values())
+                or any(character_id in (r.get("a"), r.get("b")) for r in self.data["duos"].values()))
 
 
 class HistoryStore:
@@ -133,29 +209,29 @@ class HistoryStore:
     def __init__(self, data_dir: Path, max_entries: int) -> None:
         self.dir = Path(data_dir) / "history"
         self.max_entries = max_entries
-        self._mem: dict[int, list[dict]] = {}
+        self._mem: dict[int | str, list[dict]] = {}
 
-    def _path(self, channel_id: int) -> Path:
+    def _path(self, channel_id: int | str) -> Path:
         return self.dir / f"{channel_id}.json"
 
-    def get(self, channel_id: int) -> list[dict]:
+    def get(self, channel_id: int | str) -> list[dict]:
         if channel_id not in self._mem:
             data = read_json(self._path(channel_id), [])
             self._mem[channel_id] = [m for m in data if isinstance(m, dict) and "role" in m and "content" in m] \
                 if isinstance(data, list) else []
         return self._mem[channel_id]
 
-    def _put(self, channel_id: int, msgs: list[dict]) -> None:
+    def _put(self, channel_id: int | str, msgs: list[dict]) -> None:
         self._mem[channel_id] = msgs[-self.max_entries:]
         write_json(self._path(channel_id), self._mem[channel_id])
 
-    def append(self, channel_id: int, *new: dict) -> None:
+    def append(self, channel_id: int | str, *new: dict) -> None:
         self._put(channel_id, [*self.get(channel_id), *new])
 
-    def reset(self, channel_id: int, *new: dict) -> None:
+    def reset(self, channel_id: int | str, *new: dict) -> None:
         self._put(channel_id, list(new))
 
-    def delete(self, channel_id: int) -> None:
+    def delete(self, channel_id: int | str) -> None:
         self._mem.pop(channel_id, None)
         try:
             self._path(channel_id).unlink()
