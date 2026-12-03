@@ -122,14 +122,14 @@ class ChatEngine:
                     out = await self._ask(system, [{"role": "user", "content": sent}, *tail], max_tokens, channel_id)
                 except (LLMHTTPError, aiohttp.ClientError, asyncio.TimeoutError) as e2:
                     log.warning("재시도도 실패: %r", e2)
-                    return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요."
+                    return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요." + self.backend_hint(channel_id)
             elif e.context_overflow:
                 return None, "캐릭터 설정이나 메시지가 너무 길어서 처리하지 못했어요. 메시지를 줄이거나 PERSONA_CHAR_BUDGET을 낮춰 주세요."
             else:
-                return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요."
+                return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요." + self.backend_hint(channel_id)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             log.warning("LLM 연결 실패: %r", e)
-            return None, "지금 모델 서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요."
+            return None, "지금 모델 서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요." + self.backend_hint(channel_id)
         out = strip_asset_tags(out)  # 카드가 시키는 감정 이미지 표식(<이름|감정>)은 디스코드에서 쓸 수 없어 지운다
         if not out:
             return None, "빈 응답이 왔어요. 다시 말해 주세요."
@@ -168,12 +168,20 @@ class ChatEngine:
         except LLMHTTPError as e:
             log.warning("이어쓰기 LLM HTTP 오류: %s", e)
             return None, ("캐릭터 설정이나 대화가 너무 길어서 이어 쓰지 못했어요." if e.context_overflow
-                          else "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요.")
+                          else "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요." + self.backend_hint(channel_id))
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             log.warning("이어쓰기 LLM 연결 실패: %r", e)
-            return None, "지금 모델 서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요."
+            return None, "지금 모델 서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요." + self.backend_hint(channel_id)
         out = strip_asset_tags(out)
         return (out, None) if out else (None, "이어 쓸 내용이 나오지 않았어요.")
+
+    def backend_hint(self, channel_id: int | str) -> str:
+        """채널이 로컬이 아닌 모델(CLI 브리지)을 쓰는 중이면 오류 안내 끝에 붙일 말."""
+        name = self.conf(channel_id).get("backend")
+        if not name or name == "local":
+            return ""
+        label = self.s.backends().get(name, {}).get("label", name)
+        return f" (지금 모델: {label} — `/캐릭터 모델`에서 로컬로 바꿀 수 있어요)"
 
     def recent_history(self, channel_id: int | str, hist: list[dict]) -> list[dict]:
         """모델에 보낼 최근 대화: 최근 history_turns번만, 채널 설정의 글자 수 예산 안에서(항상 user 턴으로 시작)."""
@@ -188,6 +196,8 @@ class ChatEngine:
         limit = max_tokens or conf.get("max_tokens")
         if limit:
             kw["max_tokens"] = limit
+        if conf.get("backend"):
+            kw["backend"] = conf["backend"]
         out = await self.llm.chat(system, messages, **kw)
         stats = getattr(out, "stats", None)
         if stats and channel_id is not None:

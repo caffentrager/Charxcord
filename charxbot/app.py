@@ -20,7 +20,7 @@ from .config import ROOT, Settings, load_env
 from .duo import DuoManager
 from .llm import LLMClient
 from .chatui import EDIT_LIMIT, EditModal, SwipeButton, swipe_view
-from .panel import ConfirmView, PanelButton, notice_text, panel_view
+from .panel import ConfirmView, ModelSelect, PanelButton, main_guide, model_view, notice_text, panel_view
 from .status import extract_status
 from .store import Bindings, HistoryStore, Library, SwipeStore
 from .textutil import channel_name, chunk, sanitize_name, split_reply
@@ -124,6 +124,45 @@ class Bot(discord.Client):
                 pass
             except discord.HTTPException as e:
                 log.info("업로드 메시지를 지우지 못했어요(메시지 관리 권한 확인): %s", e)
+
+    async def post_main_guide(self, channel: discord.TextChannel, duo: bool = False) -> None:
+        """메인 채널 맨 위에 사용법 안내를 올리고 고정한다. 이전 안내가 있으면 지우고 새로 올린다.
+        일반 메인 채널에 CLI 브리지가 설정돼 있으면 안내에 모델 선택 메뉴가 붙는다."""
+        conf = self.bindings.main_conf(channel.id)
+        if conf.get("guide"):
+            try:
+                await channel.get_partial_message(conf["guide"]).delete()
+            except discord.HTTPException:
+                pass
+        current = conf.get("backend")
+        kw = {"view": model_view(channel.id, self.s.backends(), current)} if (self.s.bridge_url and not duo) else {}
+        try:
+            msg = await channel.send(main_guide(self.s, duo, current), allowed_mentions=NO_MENTIONS, **kw)
+        except discord.HTTPException as e:
+            log.warning("안내 메시지를 올리지 못했어요: %s", e)
+            return
+        self.bindings.set_main_conf(channel.id, guide=msg.id)
+        try:
+            await msg.pin()
+        except discord.HTTPException:
+            pass  # 메시지 관리 권한이 없으면 고정만 빠진다
+
+    async def model_picked(self, interaction: discord.Interaction, main_id: int, name: str) -> None:
+        """메인 채널 안내의 모델 메뉴에서 고른 값을 저장한다(채널 관리 권한). 이후 이 메인 채널에서 만드는 캐릭터가 그 모델을 쓴다."""
+        routes = self.s.backends()
+        if not interaction.permissions.manage_channels:
+            await interaction.response.send_message("채널 관리 권한이 있는 사람만 바꿀 수 있어요.", ephemeral=True)
+            return
+        if name not in routes:
+            await interaction.response.send_message("지금은 쓸 수 없는 모델이에요.", ephemeral=True)
+            return
+        backend = None if name == "local" else name
+        self.bindings.set_main_conf(main_id, backend=backend)
+        await interaction.response.edit_message(content=main_guide(self.s, False, backend),
+                                                view=model_view(main_id, routes, backend))
+        await interaction.followup.send(
+            f"이제 이 메인 채널에서 새로 만드는 캐릭터는 **{routes[name]['label']}**를 써요. 이미 만든 채널은 그대로예요(`/캐릭터 모델`로 바꿀 수 있어요).",
+            ephemeral=True)
 
     async def mark_notice(self, rec: dict, text: str) -> None:
         """메인 채널의 '채널을 만들었어요' 안내 메시지를 지운다. 지우지 못하면(메시지 관리 권한 없음) 글을 text로 고치고 버튼·반응을 뗀다."""
@@ -231,7 +270,7 @@ class Bot(discord.Client):
     # ---- 생명주기 ----
     async def setup_hook(self) -> None:
         await self.llm.start()
-        self.add_dynamic_items(PanelButton, SwipeButton)  # 안내 메시지·답변 아래 버튼은 봇을 다시 켜도 동작한다
+        self.add_dynamic_items(PanelButton, SwipeButton, ModelSelect)  # 안내 메시지·답변 아래 버튼은 봇을 다시 켜도 동작한다
         try:
             await self.tree.sync()
         except discord.HTTPException as e:  # 명령 등록이 거부돼도 대화 기능은 켜 둔다
@@ -375,6 +414,9 @@ class Bot(discord.Client):
             cid = self.library.add(raw, parsed)
             self.bindings.bind(channel.id, cid, m.author.id, owner, m.guild.id)
             self.bindings.add_source(channel.id, m.channel.id, m.id)
+            backend = self.bindings.main_conf(m.channel.id).get("backend")  # 이 메인 채널에서 고른 모델을 새 채널이 물려받는다
+            if backend and backend in self.s.backends():
+                self.bindings.set_conf(channel.id, backend=backend)
             try:
                 await self.post_opening(channel, cid, opening)
             except discord.HTTPException:

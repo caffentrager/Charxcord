@@ -67,10 +67,18 @@ class LLMClient:
 
     async def chat(self, system: str, messages: list[dict], *, max_tokens: int | None = None,
                    temperature: float | None = None, top_p: float | None = None, top_k: int | None = None,
-                   timeout: float = 120) -> "Reply":
+                   timeout: float = 120, backend: str | None = None) -> "Reply":
+        """모델을 한 번 부른다. backend가 있으면 그 경로(로컬이 아닌 CLI 브리지 등)로, 모르는 이름이면 로컬로 보낸다."""
         await self.start()
+        route = self.s.backends().get(backend or "local") or self.s.backends()["local"]
+        if route["key"]:
+            headers = {"Authorization": f"Bearer {route['key']}"}  # 키는 요청 머리글에만 쓰고 기록하지 않는다
+        else:
+            headers = {}
+        if route["url"] != self.s.llm_url:
+            timeout = max(timeout, 200)  # CLI는 요청마다 프로세스를 띄워서 로컬 서버보다 느리다
         payload = {
-            "model": self.s.llm_model,
+            "model": route["model"],
             "messages": [{"role": "system", "content": system}, *messages],
             "max_tokens": max_tokens or self.s.max_tokens,
             "temperature": self.s.temperature if temperature is None else temperature,
@@ -80,7 +88,7 @@ class LLMClient:
         }
         t0 = time.monotonic()
         try:
-            async with self.session.post(self.s.llm_url, json=payload,
+            async with self.session.post(route["url"], json=payload, headers=headers,
                                          timeout=aiohttp.ClientTimeout(total=timeout)) as r:
                 if r.status >= 400:
                     raise LLMHTTPError(r.status, await r.text())
@@ -93,4 +101,4 @@ class LLMClient:
         if self.log:
             self.log.record(payload, output=out, elapsed=time.monotonic() - t0,
                             usage=data.get("usage"))
-        return Reply(out, request_stats(data, self.s.llm_model, time.monotonic() - t0))
+        return Reply(out, request_stats(data, route["model"], time.monotonic() - t0))

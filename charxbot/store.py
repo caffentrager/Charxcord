@@ -91,6 +91,7 @@ class Bindings:
         self.data.setdefault("main", [])
         self.data.setdefault("channels", {})
         self.data.setdefault("duo_main", [])
+        self.data.setdefault("main_conf", {})
         self.data.setdefault("duos", {})
 
     def save(self) -> None:
@@ -107,6 +108,22 @@ class Bindings:
     def remove_main(self, channel_id: int) -> None:
         self.data["main"] = sorted(set(self.data["main"]) - {channel_id})
         self.save()
+
+    def main_conf(self, channel_id: int) -> dict:
+        """메인 채널별 설정: backend(새 캐릭터가 쓸 모델), guide(맨 위 안내 메시지 ID)."""
+        return self.data["main_conf"].get(str(channel_id)) or {}
+
+    def set_main_conf(self, channel_id: int, **changes) -> dict:
+        conf = self.data["main_conf"].setdefault(str(channel_id), {})
+        for key, value in changes.items():
+            if value is None:
+                conf.pop(key, None)
+            else:
+                conf[key] = value
+        if not conf:
+            self.data["main_conf"].pop(str(channel_id), None)
+        self.save()
+        return conf
 
     # --- 다수대화 메인 채널 / 대화 채널(캐릭터 두 명이 서로 대화) ---
     def duo_main_channels(self) -> set[int]:

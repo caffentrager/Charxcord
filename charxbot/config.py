@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Mapping
 
 ROOT = Path(__file__).resolve().parent.parent
+BACKEND_LABELS = {"claude-cli": "Claude (CLI 브리지)", "codex-cli": "Codex·ChatGPT (CLI 브리지)"}
 
 
 def load_env(path: Path) -> None:
@@ -35,6 +36,10 @@ class Settings:
     temperature: float = 1.0
     top_p: float = 0.95
     top_k: int = 64
+    # --- CLI 브리지(Claude·Codex 구독을 OpenAI 호환 API로 감싼 로컬 서버, E:\llama\cli-openai-bridge). 비워 두면 로컬 모델만 쓴다 ---
+    bridge_url: str = ""               # 예: http://127.0.0.1:8765/v1/chat/completions
+    bridge_key: str = ""               # 브리지의 CLI_BRIDGE_API_KEY와 같은 값(코덱스를 켜면 필수). 로그·화면에 찍지 않는다
+    bridge_models: tuple[str, ...] = ("claude-cli", "codex-cli")
     # --- 컨텍스트 보호 (글자 수 기준) ---
     history_turns: int = 10            # 모델에게 보내는 최근 주고받은 횟수(글자 수 예산과 함께 제한)
     history_keep_turns: int = 500      # 채널당 저장해 두는 주고받은 횟수(내보내기용. 모델에게 보내는 양과는 별개)
@@ -69,6 +74,15 @@ class Settings:
     inject_time: bool = False          # 현재 날짜·시간대를 프롬프트에 넣을지(롤플레이 몰입을 해칠 수 있어 기본 꺼짐)
     data_dir: Path = ROOT / "data"
 
+    def backends(self) -> dict[str, dict]:
+        """채널에서 고를 수 있는 모델 경로. 'local'은 항상 있고, 브리지 주소가 있으면 브리지의 모델들이 더해진다."""
+        out = {"local": {"label": f"로컬 ({self.llm_model})", "url": self.llm_url, "model": self.llm_model, "key": ""}}
+        if self.bridge_url:
+            for model in self.bridge_models:
+                out[model] = {"label": BACKEND_LABELS.get(model, model), "url": self.bridge_url, "model": model,
+                              "key": self.bridge_key}
+        return out
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
         e = os.environ if env is None else env
@@ -81,6 +95,9 @@ class Settings:
             token=e.get("DISCORD_TOKEN", ""),
             llm_url=e.get("LLM_URL") or d.llm_url,
             llm_model=e.get("LLM_MODEL") or d.llm_model,
+            bridge_url=(e.get("BRIDGE_URL") or "").strip(),
+            bridge_key=(e.get("BRIDGE_API_KEY") or "").strip(),
+            bridge_models=tuple(m.strip() for m in (e.get("BRIDGE_MODELS") or "").split(",") if m.strip()) or d.bridge_models,
             max_tokens=num("MAX_TOKENS", d.max_tokens, int),
             temperature=num("TEMPERATURE", d.temperature, float),
             top_p=num("TOP_P", d.top_p, float),

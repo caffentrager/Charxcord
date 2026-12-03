@@ -336,3 +336,33 @@ def stats_text(stats: dict | None) -> str:
              f"생성 속도 {n(stats.get('tokens_per_second'), ' 토큰/초')} · 프롬프트 처리 {n(stats.get('prompt_per_second'), ' 토큰/초')}",
              f"걸린 시간 {n(stats.get('seconds'), '초')}"]
     return "\n".join(lines)
+
+
+# ---- 채널별 모델 선택(로컬 / CLI 브리지) ----
+class ModelView(discord.ui.View):
+    """이 채널의 캐릭터가 쓸 모델을 고른다. 고르면 다음 답변부터 그 경로로 간다(대화 기록은 그대로)."""
+
+    def __init__(self, bot: "Bot", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.bot, self.channel_id, self.user_id = bot, channel_id, user_id
+        routes = bot.s.backends()
+        current = bot.bindings.conf(channel_id).get("backend") or "local"
+        select = discord.ui.Select(
+            placeholder="모델 선택",
+            options=[discord.SelectOption(label=r["label"][:100], value=name, default=name == current) for name, r in routes.items()])
+        select.callback = self.chosen
+        self.select = select
+        self.add_item(select)
+
+    async def chosen(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("연 사람만 고를 수 있어요.", ephemeral=True)
+            return
+        name = self.select.values[0]
+        routes = self.bot.s.backends()
+        if self.bot.bindings.get(self.channel_id) is None or name not in routes:
+            await interaction.response.edit_message(content="바꿀 수 없어요. 채널이 지워졌거나 지금은 쓸 수 없는 모델이에요.", view=None)
+            return
+        self.bot.bindings.set_conf(self.channel_id, backend=None if name == "local" else name)
+        self.stop()
+        await interaction.response.edit_message(content=f"이 채널은 이제 **{routes[name]['label']}**를 써요. 다음 답변부터 적용돼요.", view=None)

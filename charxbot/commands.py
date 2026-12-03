@@ -9,39 +9,14 @@ import discord
 from discord import app_commands
 
 from . import prompt
-from .chatui import (MAX_OPTIONS, GreetingView, LoreView, PersonaModal, SettingsModal, conf_summary, lore_text,
-                     stats_text)
+from .chatui import (MAX_OPTIONS, GreetingView, LoreView, ModelView, PersonaModal, SettingsModal, conf_summary,
+                     lore_text, stats_text)
 from .export import export_chat
+from .panel import main_guide  # noqa: F401  (다른 곳에서 commands.main_guide로 가져다 쓴다)
 from .textutil import channel_name
 
 if TYPE_CHECKING:
     from .app import Bot
-
-
-def main_guide(s, duo: bool) -> str:
-    """메인 채널에 올리는 안내문. 제한 값은 현재 설정에서 읽는다."""
-    limits = (f"- 파일 크기 최대 {s.max_charx_bytes // (1024 * 1024)}MB · 서버당 채널 {s.max_channels_per_guild}개까지 · "
-              f"같은 사람은 {int(s.upload_cooldown)}초에 한 번")
-    if duo:
-        return "\n".join([
-            "## 💬 다수대화 메인 채널",
-            "`.charx` 카드를 **두 장** 올리면 두 캐릭터가 서로 대화하는 채널(`이름-x-이름`)을 만들어요. 파일 대신 **RisuRealm 캐릭터 주소**를 붙여 넣어도 돼요(파일이 너무 클 때).",
-            "- 한 번에 두 장을 올려도 되고, 한 장씩 따로 올려도 돼요(1시간 안에 짝을 맞춰요). 한 메시지에 4장까지, 네 장이면 두 쌍이 만들어져요.",
-            f"- 한 번에 {s.duo_turns}번 말하고 쉬어요. 이어가려면 `/대화 계속`, 멈추려면 `/대화 중지`.",
-            "- 대화 채널에서 그냥 말하면 다음 차례의 캐릭터에게 끼어든 말로 전달돼요. `//`로 시작하면 무시해요.",
-            f"- 만들어진 뒤 이 채널의 안내 메시지에 달린 {'❌'}를 누르면 채널이 지워져요(올린 사람 또는 채널 관리 권한).",
-            limits,
-            f"- 동시에 진행되는 대화는 {s.duo_max_running}개까지예요.",
-        ])
-    return "\n".join([
-        "## 📎 캐릭터 메인 채널",
-        "`.charx` 카드를 올리면 캐릭터 이름으로 새 채널을 만들고, 첫 인사를 올려요. 그 채널에서는 멘션 없이 모든 말에 캐릭터가 답해요.",
-        "- 파일이 너무 커서 안 올라가면 **RisuRealm 캐릭터 주소**(`realm.risuai.net/character/…`)를 붙여 넣으세요. 봇이 직접 받아와요.",
-        "- 만든 뒤 안내 메시지의 **🗑️ 삭제**, **🔄 삭제 후 재생성** 버튼을 쓸 수 있어요(올린 사람 또는 채널 관리 권한, 확인 창이 떠요). 삭제하면 올린 charx 메시지와 안내도 같이 지워져요.",
-        "- 채널에서 `//`로 시작하는 말에는 답하지 않아요. 가장 최근 답변 아래 버튼으로 🔄 재생성, ◀▶ 후보 넘기기, ✏️ 수정, ➕ 이어쓰기, ↩️ 되돌리기를 쓸 수 있어요.",
-        "- `/캐릭터 인사`로 첫 인사를 고르고, `/캐릭터 페르소나`로 내 이름과 설정을 정해요. `/캐릭터 설정`(생성 설정), `/캐릭터 로어북`, `/캐릭터 통계`, `/캐릭터 내보내기`도 있어요. `/캐릭터 초기화`는 처음부터 다시 시작해요.",
-        limits,
-    ])
 
 
 def register_commands(bot: "Bot") -> None:
@@ -64,13 +39,19 @@ def register_commands(bot: "Bot") -> None:
 
     async def post_guide(interaction: discord.Interaction, duo: bool) -> None:
         """메인 채널로 지정하면 그 채널에 사용법·제한을 안내 메시지로 올리고 고정한다(권한이 없으면 올리기만/건너뜀)."""
-        if not isinstance(interaction.channel, discord.TextChannel):
+        if isinstance(interaction.channel, discord.TextChannel):
+            await bot.post_main_guide(interaction.channel, duo)
+
+    @main.command(name="안내", description="이 메인 채널 맨 위에 사용법 안내(모델 선택 메뉴 포함)를 다시 올리고 고정합니다")
+    async def main_guide_cmd(interaction: discord.Interaction) -> None:
+        if not await need_perm(interaction):
             return
-        try:
-            msg = await interaction.channel.send(main_guide(bot.s, duo), allowed_mentions=discord.AllowedMentions.none())
-            await msg.pin()
-        except discord.HTTPException:
-            pass  # 메시지 관리 권한이 없으면 고정만 빠진다
+        cid = interaction.channel_id
+        if cid not in bot.main_channels() and cid not in bot.duo_main_channels():
+            await interaction.response.send_message("메인 채널에서 써 주세요. (`/메인채널 설정`으로 지정할 수 있어요)", ephemeral=True)
+            return
+        await interaction.response.send_message("안내를 새로 올릴게요.", ephemeral=True)
+        await post_guide(interaction, duo=cid in bot.duo_main_channels())
 
     @main.command(name="설정", description="이 채널을 charx 업로드용 메인 채널로 지정합니다")
     async def main_set(interaction: discord.Interaction) -> None:
@@ -157,6 +138,9 @@ def register_commands(bot: "Bot") -> None:
                  f"로어북 {len(c.lorebook)}개 · 대체 인사 {len(c.alternate_greetings)}개" + (f" · 태그 {', '.join(c.tags[:8])}" if c.tags else ""),
                  desc[:500] + ("…" if len(desc) > 500 else "")]
         conf = bot.bindings.conf(interaction.channel_id)
+        route = bot.s.backends().get(conf.get("backend") or "local")
+        if conf.get("backend"):
+            lines.append("모델: " + (route["label"] if route else f"{conf['backend']} (지금은 설정에 없어 로컬로 대신 써요)"))
         if conf:
             lines.append("설정: " + conf_summary(conf, bot.s) + ("" if conf.get("lore", True) else " · 로어북 꺼짐"))
         if c.unsupported:
@@ -228,6 +212,21 @@ def register_commands(bot: "Bot") -> None:
             return
         await interaction.response.send_message(lore_text(bot, interaction.channel_id),
                                                 view=LoreView(bot, interaction.channel_id, interaction.user.id), ephemeral=True)
+
+    @char.command(name="모델", description="이 채널의 캐릭터가 쓸 모델(로컬 / Claude / Codex)을 고릅니다")
+    async def model(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        routes = bot.s.backends()
+        if len(routes) < 2:
+            await interaction.response.send_message(
+                f"지금은 로컬 모델({bot.s.llm_model})만 쓸 수 있어요. Claude·Codex를 쓰려면 `.env`에 `BRIDGE_URL`을 설정하세요.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "이 채널의 캐릭터가 쓸 모델을 고르세요. Claude·Codex(CLI 브리지)는 느리고 구독 사용량을 쓰며, "
+            "온도·최대 토큰 같은 생성 설정이 적용되지 않아요.",
+            view=ModelView(bot, interaction.channel_id, interaction.user.id), ephemeral=True)
 
     @char.command(name="통계", description="마지막 답변의 토큰 수와 속도를 봅니다")
     async def stats(interaction: discord.Interaction) -> None:
