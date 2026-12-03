@@ -129,3 +129,210 @@ class EditModal(discord.ui.Modal, title="답변 수정"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await self.bot.apply_edit(interaction, self.channel_id, (self.text_input.value or "").strip())
+
+
+# ---- 채널별 생성 설정 ----
+# (키, 입력 창 이름, 변환 함수, 최소, 최대)
+SETTING_FIELDS = [
+    ("temperature", "온도 (0~2)", float, 0.0, 2.0),
+    ("top_p", "top_p (0~1)", float, 0.0, 1.0),
+    ("top_k", "top_k (0~200)", int, 0, 200),
+    ("max_tokens", "최대 답변 길이 (토큰, 16~8192)", int, 16, 8192),
+    ("history_chars", "모델에 보내는 대화 길이 (글자, 500~60000)", int, 500, 60000),
+]
+
+
+def parse_settings(values: dict[str, str]) -> tuple[dict, list[str]]:
+    """입력 창의 글을 검사해 (바꿀 값, 오류 목록)을 돌려준다. 빈 칸은 None(서버 기본값으로 되돌림)."""
+    changes: dict = {}
+    errors: list[str] = []
+    for key, label, cast, lo, hi in SETTING_FIELDS:
+        raw = (values.get(key) or "").strip()
+        if not raw:
+            changes[key] = None
+            continue
+        try:
+            value = cast(raw)
+        except ValueError:
+            errors.append(f"{label}: 숫자를 넣어 주세요.")
+            continue
+        if not lo <= value <= hi:
+            errors.append(f"{label}: {lo}~{hi} 사이로 넣어 주세요.")
+        else:
+            changes[key] = value
+    return changes, errors
+
+
+def conf_summary(conf: dict, defaults) -> str:
+    """지금 적용 중인 생성 설정을 한 줄로(채널 설정이 있으면 표시, 없으면 서버 기본값)."""
+    effective = {"temperature": defaults.temperature, "top_p": defaults.top_p, "top_k": defaults.top_k,
+                 "max_tokens": defaults.max_tokens, "history_chars": defaults.history_char_budget}
+    names = {k: label.split(" (")[0] for k, label, *_ in SETTING_FIELDS}
+    return " · ".join(f"{names[k]} {conf.get(k, effective[k])}" + ("*" if k in conf else "") for k in effective)
+
+
+class SettingsModal(discord.ui.Modal, title="대화 설정"):
+    """이 채널의 생성 설정. 빈 칸은 서버 기본값을 씁니다."""
+
+    def __init__(self, bot: "Bot", channel_id: int) -> None:
+        super().__init__()
+        self.bot, self.channel_id = bot, channel_id
+        conf, s = bot.bindings.conf(channel_id), bot.s
+        defaults = {"temperature": s.temperature, "top_p": s.top_p, "top_k": s.top_k, "max_tokens": s.max_tokens,
+                    "history_chars": s.history_char_budget}
+        self.inputs: dict[str, discord.ui.TextInput] = {}
+        for key, label, *_ in SETTING_FIELDS:
+            item = discord.ui.TextInput(label=label[:45], default=str(conf[key]) if key in conf else None,
+                                        placeholder=f"서버 기본값 {defaults[key]}", required=False, max_length=8)
+            self.inputs[key] = item
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        changes, errors = parse_settings({k: i.value for k, i in self.inputs.items()})
+        if errors:
+            await interaction.response.send_message("저장하지 않았어요:\n" + "\n".join(f"- {e}" for e in errors), ephemeral=True)
+            return
+        if self.bot.bindings.get(self.channel_id) is None:
+            await interaction.response.send_message("이미 지워진 채널이에요.", ephemeral=True)
+            return
+        conf = self.bot.bindings.set_conf(self.channel_id, **changes)
+        await interaction.response.send_message(
+            "저장했어요. 다음 답변부터 적용돼요. (`*`는 이 채널에서 바꾼 값)\n" + conf_summary(conf, self.bot.s), ephemeral=True)
+
+
+# ---- 로어북 보기·켜고 끄기 ----
+LORE_PAGE = 25
+
+
+def lore_title(entry) -> str:
+    return entry.name or (entry.keys[0] if entry.keys else "") or entry.content[:30]
+
+
+def lore_active(bot: "Bot", channel_id: int):
+    """최근 대화 기준으로 지금 프롬프트에 들어갈 로어북 항목들(채널 설정 반영)."""
+    from . import prompt
+    got = bot.character_of(channel_id)
+    if got is None:
+        return None, []
+    rec, c = got
+    conf = bot.bindings.conf(channel_id)
+    if not conf.get("lore", True):
+        return c, []
+    off = set(conf.get("lore_off", ()))
+    depth = c.lore_scan_depth or bot.s.lore_scan_messages
+    scan = "\n".join(m["content"] for m in bot.histories.get(channel_id)[-depth:])
+    entries = [e for e in c.lorebook if e.index not in off]
+    return c, prompt.select_lore(entries, scan, bot.s.lore_char_budget, c.lore_token_budget, c.lore_recursive)
+
+
+def lore_text(bot: "Bot", channel_id: int) -> str:
+    from . import prompt
+    c, active = lore_active(bot, channel_id)
+    if c is None:
+        return "이미 지워진 채널이에요."
+    conf = bot.bindings.conf(channel_id)
+    off = [i for i in conf.get("lore_off", ()) if any(e.index == i for e in c.lorebook)]
+    head = f"**로어북** {len(c.lorebook)}개 · " + ("켜짐" if conf.get("lore", True) else "**꺼짐**") + (f" · 끈 항목 {len(off)}개" if off else "")
+    if not c.lorebook:
+        return head + "\n이 카드에는 로어북이 없어요."
+    lines = [head, "", "지금 프롬프트에 들어갈 항목 (최근 대화 기준):"]
+    lines += [f"- {lore_title(e)[:40]} (~{int(prompt.est_tokens(e.content))}토큰)" for e in active[:15]] or ["- 없음"]
+    if len(active) > 15:
+        lines.append(f"- … 외 {len(active) - 15}개")
+    lines.append("\n아래 메뉴에서 **선택된 항목만 켜져요**(선택을 풀면 끔). 키워드가 대화에 나올 때만 실제로 들어가요.")
+    return "\n".join(lines)[:1900]
+
+
+class LoreView(discord.ui.View):
+    def __init__(self, bot: "Bot", channel_id: int, user_id: int, page: int = 0) -> None:
+        super().__init__(timeout=300)
+        self.bot, self.channel_id, self.user_id = bot, channel_id, user_id
+        got = bot.character_of(channel_id)
+        entries = got[1].lorebook if got else []
+        self.pages = max(1, -(-len(entries) // LORE_PAGE))
+        self.page = min(max(page, 0), self.pages - 1)
+        conf = bot.bindings.conf(channel_id)
+        off = set(conf.get("lore_off", ()))
+        shown = entries[self.page * LORE_PAGE:(self.page + 1) * LORE_PAGE]
+        if shown:
+            from . import prompt
+            options = [discord.SelectOption(
+                label=f"{e.index + 1}. {lore_title(e)}"[:100], value=str(e.index), default=e.index not in off,
+                description=(("항상 · " if e.constant else "") + (f"키: {', '.join(e.keys[:3])} · " if e.keys else "")
+                             + f"~{int(prompt.est_tokens(e.content))}토큰")[:100]) for e in shown]
+            select = discord.ui.Select(placeholder=f"켤 항목 선택 ({self.page + 1}/{self.pages}쪽)", min_values=0,
+                                       max_values=len(options), options=options, row=0)
+            select.callback = self.picked
+            self.select = select
+            self.add_item(select)
+        toggle = discord.ui.Button(label="로어북 끄기" if conf.get("lore", True) else "로어북 켜기", row=1,
+                                   style=discord.ButtonStyle.danger if conf.get("lore", True) else discord.ButtonStyle.success)
+        toggle.callback = self.toggled
+        self.add_item(toggle)
+        all_on = discord.ui.Button(label="모두 켜기", row=1, disabled=not off)
+        all_on.callback = self.all_on
+        self.add_item(all_on)
+        if self.pages > 1:
+            prev_b = discord.ui.Button(label="◀", row=1, disabled=self.page == 0)
+            next_b = discord.ui.Button(label="▶", row=1, disabled=self.page >= self.pages - 1)
+            prev_b.callback, next_b.callback = self.go_prev, self.go_next
+            self.add_item(prev_b)
+            self.add_item(next_b)
+
+    async def refresh(self, interaction: discord.Interaction, page: int | None = None) -> None:
+        view = LoreView(self.bot, self.channel_id, self.user_id, self.page if page is None else page)
+        await interaction.response.edit_message(content=lore_text(self.bot, self.channel_id), view=view)
+
+    async def allowed(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("연 사람만 바꿀 수 있어요.", ephemeral=True)
+            return False
+        if self.bot.bindings.get(self.channel_id) is None:
+            await interaction.response.edit_message(content="이미 지워진 채널이에요.", view=None)
+            return False
+        return True
+
+    async def picked(self, interaction: discord.Interaction) -> None:
+        if not await self.allowed(interaction):
+            return
+        got = self.bot.character_of(self.channel_id)
+        page_entries = got[1].lorebook[self.page * LORE_PAGE:(self.page + 1) * LORE_PAGE]
+        on = {int(v) for v in self.select.values}
+        off = set(self.bot.bindings.conf(self.channel_id).get("lore_off", ()))
+        off = (off - {e.index for e in page_entries}) | {e.index for e in page_entries if e.index not in on}
+        self.bot.bindings.set_conf(self.channel_id, lore_off=sorted(off) or None)
+        await self.refresh(interaction)
+
+    async def toggled(self, interaction: discord.Interaction) -> None:
+        if not await self.allowed(interaction):
+            return
+        enabled = self.bot.bindings.conf(self.channel_id).get("lore", True)
+        self.bot.bindings.set_conf(self.channel_id, lore=None if not enabled else False)
+        await self.refresh(interaction)
+
+    async def all_on(self, interaction: discord.Interaction) -> None:
+        if await self.allowed(interaction):
+            self.bot.bindings.set_conf(self.channel_id, lore_off=None)
+            await self.refresh(interaction)
+
+    async def go_prev(self, interaction: discord.Interaction) -> None:
+        if await self.allowed(interaction):
+            await self.refresh(interaction, self.page - 1)
+
+    async def go_next(self, interaction: discord.Interaction) -> None:
+        if await self.allowed(interaction):
+            await self.refresh(interaction, self.page + 1)
+
+
+def stats_text(stats: dict | None) -> str:
+    """마지막 요청의 토큰 수와 속도를 사람이 읽는 글로."""
+    if not stats:
+        return "아직 이 채널에서 모델을 부른 기록이 없어요. 한 번 대화한 뒤에 다시 확인해 주세요."
+
+    def n(v, unit=""):
+        return "-" if v is None else (f"{v:,.1f}{unit}" if isinstance(v, float) else f"{v:,}{unit}")
+    lines = [f"모델: {stats.get('model') or '?'}",
+             f"입력(프롬프트) {n(stats.get('prompt_tokens'), ' 토큰')} · 출력 {n(stats.get('completion_tokens'), ' 토큰')}",
+             f"생성 속도 {n(stats.get('tokens_per_second'), ' 토큰/초')} · 프롬프트 처리 {n(stats.get('prompt_per_second'), ' 토큰/초')}",
+             f"걸린 시간 {n(stats.get('seconds'), '초')}"]
+    return "\n".join(lines)

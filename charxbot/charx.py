@@ -39,6 +39,7 @@ class LoreEntry:
     use_regex: bool = False       # True면 keys를 정규식으로 본다
     insertion_order: int = 0
     name: str = ""
+    index: int = -1               # 카드 로어북에서의 원래 위치(채널 설정에서 항목을 끌 때 쓰는 번호)
 
 
 @dataclass
@@ -60,6 +61,7 @@ class Character:
     lore_scan_depth: int = 0        # 키워드를 찾을 최근 메시지 수
     lore_token_budget: int = 0      # 로어북이 쓸 수 있는 토큰 수
     lore_recursive: bool = False    # 고른 항목의 본문에 다른 항목의 키워드가 있으면 그 항목도 켠다
+    unsupported: list[str] = field(default_factory=list)  # 카드에 있지만 이 봇이 지원하지 않는 기능(업로드 때 알려 준다)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -129,6 +131,7 @@ def _lorebook(book) -> list[LoreEntry]:
             use_regex=bool(e.get("use_regex")),
             insertion_order=order if isinstance(order, int) else i,
             name=_s(e.get("name")) or _s(e.get("comment")),
+            index=i,
         ))
     return out
 
@@ -173,6 +176,46 @@ def _lore_settings(data: dict) -> tuple[int, int, bool]:
     budget = _int_in(book.get("token_budget"), 1, 100_000) or _int_in(rl.get("tokenBudget"), 1, 100_000)
     rec = book.get("recursive_scanning", rl.get("recursiveScanning"))
     return depth, budget, rec is True
+
+
+_MACRO = re.compile(r"\{\{\s*([^{}:\s/][^{}:\s]*)")
+_HANDLED_MACROS = {"char", "user", "original", "bot", "none"}
+
+
+def _nonempty(v) -> bool:
+    return bool(v) and v not in ("[]", "{}", "null")
+
+
+def _unsupported(data: dict, char: Character, files: dict) -> list[str]:
+    """카드에 들어 있지만 이 봇이 처리하지 않는 Risu 기능들. 조용히 무시하지 않고 사용자에게 알리기 위한 목록이다."""
+    out: list[str] = []
+    ext = data.get("extensions") if isinstance(data.get("extensions"), dict) else {}
+    risu = ext.get("risuai") if isinstance(ext.get("risuai"), dict) else {}
+    if "module.risum" in files:
+        out.append("Risu 모듈(module.risum)의 스크립트·트리거")
+    scripts = risu.get("customScripts")
+    if isinstance(scripts, list) and scripts:
+        out.append(f"정규식 스크립트(customScripts) {len(scripts)}개")
+    triggers = risu.get("triggerscript")
+    if isinstance(triggers, list) and triggers:
+        out.append(f"트리거 스크립트 {len(triggers)}개")
+    if _nonempty(risu.get("defaultVariables")):
+        out.append("변수 초기값(defaultVariables)")
+    texts = [char.description, char.personality, char.scenario, char.first_mes, char.mes_example, char.system_prompt,
+             char.post_history_instructions, *char.alternate_greetings, *(e.content for e in char.lorebook)]
+    names = sorted({m.group(1).lower() for t in texts for m in _MACRO.finditer(t)} - _HANDLED_MACROS)
+    if names:
+        out.append("Risu 매크로 " + ", ".join("{{" + n + "}}" for n in names[:4]) + (f" 외 {len(names) - 4}개" if len(names) > 4 else ""))
+    regex_keys = sum(1 for e in char.lorebook if e.use_regex)
+    if regex_keys:
+        out.append(f"로어북 정규식 키 {regex_keys}개(`|`로 나눈 단순한 키만 지원)")
+    assets = data.get("assets")
+    extra = [a for a in assets if isinstance(a, dict) and a.get("type") != "icon"] if isinstance(assets, list) else []
+    if extra:
+        out.append(f"추가 에셋(감정·배경 이미지 등) {len(extra)}개는 표시하지 않음")
+    if isinstance(risu.get("backgroundHTML"), str) and risu["backgroundHTML"].strip():
+        out.append("배경 HTML")
+    return out
 
 
 def _find_avatar(zf: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo], data: dict) -> tuple[bytes | None, str]:
@@ -224,6 +267,7 @@ def parse_charx(data: bytes) -> ParsedCharx:
             except (UnicodeDecodeError, ValueError) as e:
                 raise CharxError("card.json을 읽을 수 없어요.") from e
             character, card_data = _character(card)
+            character.unsupported = _unsupported(card_data, character, files)
             avatar, ext = _find_avatar(zf, files, card_data)
     except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error, EOFError) as e:
         raise CharxError("zip 내용을 읽을 수 없어요. (손상됐거나 암호가 걸린 파일일 수 있어요)") from e

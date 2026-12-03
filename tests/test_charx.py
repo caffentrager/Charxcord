@@ -136,3 +136,33 @@ def test_garbage_lore_settings_are_ignored():
     card["data"]["character_book"].update({"scan_depth": "8", "token_budget": -5, "recursive_scanning": "yes"})
     c = parse_charx(make_charx(card, {})).character
     assert (c.lore_scan_depth, c.lore_token_budget, c.lore_recursive) == (0, 0, False)
+
+
+def test_unsupported_risu_features_are_listed_not_silently_ignored():
+    import copy
+
+    from conftest import make_charx
+    from make_sample_charx import CARD
+
+    from charxbot.charx import parse_charx
+    c = copy.deepcopy(CARD)
+    d = c["data"]
+    d["description"] += " {{getvar::기분}} {{none}} {{random::a,b}}"
+    d["assets"] = [*d["assets"], {"type": "x-risu-asset", "uri": "embeded://assets/other/a.png", "name": "happy", "ext": "png"}]
+    d["character_book"]["entries"][0]["use_regex"] = True
+    d["extensions"] = {"risuai": {"customScripts": [{"in": "a", "out": "b"}], "triggerscript": [{"x": 1}],
+                                  "defaultVariables": "mood=1", "backgroundHTML": "<style></style>"}}
+    raw = make_charx(c, {"assets/icon/images/main.png": b"x", "module.risum": b"binary"})
+    got = parse_charx(raw).character.unsupported
+    text = " | ".join(got)
+    for needle in ("module.risum", "customScripts) 1개", "트리거 스크립트 1개", "defaultVariables", "{{getvar}}", "{{random}}",
+                   "정규식 키 1개", "추가 에셋", "배경 HTML"):
+        assert needle in text, needle
+    assert "{{none}}" not in text and "{{char}}" not in text
+
+
+def test_plain_card_has_no_unsupported_features():
+    from conftest import make_charx
+
+    from charxbot.charx import parse_charx
+    assert parse_charx(make_charx()).character.unsupported == []

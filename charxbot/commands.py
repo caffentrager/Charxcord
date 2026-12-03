@@ -1,13 +1,18 @@
 """슬래시 명령: /상태, /메인채널 …, /캐릭터 …"""
 from __future__ import annotations
 
+import datetime
+import io
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 
 from . import prompt
-from .chatui import MAX_OPTIONS, GreetingView, PersonaModal
+from .chatui import (MAX_OPTIONS, GreetingView, LoreView, PersonaModal, SettingsModal, conf_summary, lore_text,
+                     stats_text)
+from .export import export_chat
+from .textutil import channel_name
 
 if TYPE_CHECKING:
     from .app import Bot
@@ -34,7 +39,7 @@ def main_guide(s, duo: bool) -> str:
         "- 파일이 너무 커서 안 올라가면 **RisuRealm 캐릭터 주소**(`realm.risuai.net/character/…`)를 붙여 넣으세요. 봇이 직접 받아와요.",
         "- 만든 뒤 안내 메시지의 **🗑️ 삭제**, **🔄 삭제 후 재생성** 버튼을 쓸 수 있어요(올린 사람 또는 채널 관리 권한, 확인 창이 떠요). 삭제하면 올린 charx 메시지와 안내도 같이 지워져요.",
         "- 채널에서 `//`로 시작하는 말에는 답하지 않아요. 가장 최근 답변 아래 버튼으로 🔄 재생성, ◀▶ 후보 넘기기, ✏️ 수정, ➕ 이어쓰기, ↩️ 되돌리기를 쓸 수 있어요.",
-        "- `/캐릭터 인사`로 첫 인사를 고르고, `/캐릭터 페르소나`로 내 이름과 설정을 정해요. `/캐릭터 초기화`는 처음부터 다시 시작해요.",
+        "- `/캐릭터 인사`로 첫 인사를 고르고, `/캐릭터 페르소나`로 내 이름과 설정을 정해요. `/캐릭터 설정`(생성 설정), `/캐릭터 로어북`, `/캐릭터 통계`, `/캐릭터 내보내기`도 있어요. `/캐릭터 초기화`는 처음부터 다시 시작해요.",
         limits,
     ])
 
@@ -151,7 +156,13 @@ def register_commands(bot: "Bot") -> None:
                  f"올린 사람: {rec['owner_name']}" + (f" · 페르소나: {persona['name']}" if persona else ""),
                  f"로어북 {len(c.lorebook)}개 · 대체 인사 {len(c.alternate_greetings)}개" + (f" · 태그 {', '.join(c.tags[:8])}" if c.tags else ""),
                  desc[:500] + ("…" if len(desc) > 500 else "")]
-        await interaction.response.send_message("\n".join(x for x in lines if x), ephemeral=True)
+        conf = bot.bindings.conf(interaction.channel_id)
+        if conf:
+            lines.append("설정: " + conf_summary(conf, bot.s) + ("" if conf.get("lore", True) else " · 로어북 꺼짐"))
+        if c.unsupported:
+            lines.append("⚠️ **지원하지 않는 기능** (카드에는 있지만 이 봇이 처리하지 않아, 원래 Risu와 다르게 동작할 수 있어요)")
+            lines += [f"- {u}" for u in c.unsupported]
+        await interaction.response.send_message("\n".join(x for x in lines if x)[:1950], ephemeral=True)
 
     @char.command(name="초기화", description="대화 기억을 지우고 처음 인사부터 다시 시작합니다")
     async def reset(interaction: discord.Interaction) -> None:
@@ -195,6 +206,58 @@ def register_commands(bot: "Bot") -> None:
         current_persona = rec.get("persona") or {}
         await interaction.response.send_modal(PersonaModal(
             bot, interaction.channel_id, current_persona.get("name", ""), current_persona.get("description", "")))
+
+    async def owner_only(interaction: discord.Interaction, rec: dict) -> bool:
+        """올린 사람이나 채널 관리 권한이 있는 사람만 통과시키고, 아니면 안내한다."""
+        if interaction.user.id == rec["owner_id"] or interaction.permissions.manage_channels:
+            return True
+        await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
+        return False
+
+    @char.command(name="설정", description="이 채널의 생성 설정(온도, 최대 답변 길이 등)을 바꿉니다")
+    async def settings(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.send_modal(SettingsModal(bot, interaction.channel_id))
+
+    @char.command(name="로어북", description="로어북을 보고 켜고 끕니다")
+    async def lorebook(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        await interaction.response.send_message(lore_text(bot, interaction.channel_id),
+                                                view=LoreView(bot, interaction.channel_id, interaction.user.id), ephemeral=True)
+
+    @char.command(name="통계", description="마지막 답변의 토큰 수와 속도를 봅니다")
+    async def stats(interaction: discord.Interaction) -> None:
+        got = await current(interaction)
+        if got is None:
+            return
+        rec, _ = got
+        conf = bot.bindings.conf(interaction.channel_id)
+        text = stats_text(bot.engine.last_stats.get(interaction.channel_id)) + "\n설정: " + conf_summary(conf, bot.s)
+        await interaction.response.send_message(text, ephemeral=True)
+
+    @char.command(name="내보내기", description="이 채널의 대화 기록을 파일로 받습니다")
+    @app_commands.describe(형식="파일 형식")
+    @app_commands.choices(형식=[app_commands.Choice(name="Markdown (.md)", value="md"),
+                                app_commands.Choice(name="텍스트 (.txt)", value="txt"),
+                                app_commands.Choice(name="JSON (.json)", value="json")])
+    async def export(interaction: discord.Interaction, 형식: app_commands.Choice[str]) -> None:
+        got = await current(interaction)
+        if got is None or not await owner_only(interaction, got[0]):
+            return
+        rec, c = got
+        history = bot.histories.get(interaction.channel_id)
+        if not history:
+            await interaction.response.send_message("내보낼 대화가 아직 없어요.", ephemeral=True)
+            return
+        data = export_chat(history, c.name, bot.user_name(rec), 형식.value)
+        name = f"{channel_name(c.name)}-{datetime.date.today():%Y%m%d}.{형식.value}"
+        await interaction.response.send_message(
+            f"대화 {len(history)}개 메시지를 담았어요. (최근 {bot.s.history_keep_turns}번 주고받은 기록까지 저장돼요)",
+            file=discord.File(io.BytesIO(data), filename=name), ephemeral=True)
 
     @char.command(name="삭제", description="이 캐릭터 채널을 지웁니다 (올린 사람 또는 채널 관리 권한)")
     async def delete(interaction: discord.Interaction) -> None:

@@ -36,7 +36,8 @@ class Settings:
     top_p: float = 0.95
     top_k: int = 64
     # --- 컨텍스트 보호 (글자 수 기준) ---
-    history_turns: int = 10            # 채널당 기억할 주고받은 횟수
+    history_turns: int = 10            # 모델에게 보내는 최근 주고받은 횟수(글자 수 예산과 함께 제한)
+    history_keep_turns: int = 500      # 채널당 저장해 두는 주고받은 횟수(내보내기용. 모델에게 보내는 양과는 별개)
     max_input_chars: int = 1500        # 한 메시지에서 모델에 넘기는 최대 글자 수
     history_char_budget: int = 6000    # 대화 기억으로 함께 보내는 최대 글자 수
     persona_char_budget: int = 10000   # 캐릭터 카드(설명·성격·상황·예시)에 쓰는 최대 글자 수
@@ -85,6 +86,7 @@ class Settings:
             top_p=num("TOP_P", d.top_p, float),
             top_k=num("TOP_K", d.top_k, int),
             history_turns=num("HISTORY_TURNS", d.history_turns, int),
+            history_keep_turns=num("HISTORY_KEEP_TURNS", d.history_keep_turns, int),
             max_input_chars=num("MAX_INPUT_CHARS", d.max_input_chars, int),
             history_char_budget=num("HISTORY_CHAR_BUDGET", d.history_char_budget, int),
             persona_char_budget=num("PERSONA_CHAR_BUDGET", d.persona_char_budget, int),

@@ -62,6 +62,9 @@ class Library:
             self._cache[cid] = Character.from_dict(data)
         except (TypeError, ValueError):
             return None
+        for i, entry in enumerate(self._cache[cid].lorebook):  # 이 기능 이전에 저장된 카드는 번호가 없어서 저장 순서로 매긴다
+            if entry.index < 0:
+                entry.index = i
         return self._cache[cid]
 
     def avatar(self, cid: str) -> Path | None:
@@ -195,6 +198,27 @@ class Bindings:
         else:
             rec.pop("persona", None)
         self.save()
+
+    def conf(self, channel_id: int | str) -> dict:
+        """채널별 설정(온도, 최대 토큰, 로어북 끄기 등). 없으면 빈 dict(서버 기본값)."""
+        rec = self.data["channels"].get(str(channel_id))
+        return (rec or {}).get("conf") or {}
+
+    def set_conf(self, channel_id: int, **changes) -> dict:
+        """설정 값을 바꾼다. 값이 None이면 그 설정을 지워 서버 기본값으로 돌린다."""
+        rec = self.data["channels"].get(str(channel_id))
+        if rec is None:
+            return {}
+        conf = rec.setdefault("conf", {})
+        for key, value in changes.items():
+            if value is None:
+                conf.pop(key, None)
+            else:
+                conf[key] = value
+        if not conf:
+            rec.pop("conf", None)
+        self.save()
+        return rec.get("conf", {})
 
     def move(self, old_id: int, new_id: int) -> dict | None:
         """캐릭터 채널의 연결을 새 채널 ID로 옮긴다(삭제 후 재생성). 올린 사람, 업로드·안내 메시지 기록은 그대로 이어진다."""

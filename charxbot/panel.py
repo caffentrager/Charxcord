@@ -61,6 +61,18 @@ class ConfirmView(discord.ui.View):
         await interaction.response.edit_message(content="취소했어요.", view=None)
 
 
-def notice_text(name: str, channel: discord.abc.GuildChannel) -> str:
-    """메인 채널에 올리는 안내 메시지 본문(채널을 만들었다는 알림과 버튼 설명)."""
-    return f"**{name}** 채널을 만들었어요: {channel.mention}\n삭제하거나 처음부터 다시 만들려면 아래 버튼을 누르세요."
+def warning_line(unsupported: list[str]) -> str:
+    """지원하지 않는 기능이 있으면 한 줄 경고(앞 3개만, 나머지는 /캐릭터 정보에서)."""
+    if not unsupported:
+        return ""
+    shown = ", ".join(unsupported[:3]) + (f" 외 {len(unsupported) - 3}개" if len(unsupported) > 3 else "")
+    return f"⚠️ 이 카드에는 지원하지 않는 기능이 있어요: {shown} (자세한 내용은 `/캐릭터 정보`)"
+
+
+def notice_text(name: str, channel: discord.abc.GuildChannel, unsupported: list[str] | None = None) -> str:
+    """메인 채널에 올리는 안내 메시지 본문(채널을 만들었다는 알림, 지원하지 않는 기능 경고, 버튼 설명)."""
+    lines = [f"**{name}** 채널을 만들었어요: {channel.mention}"]
+    if unsupported:
+        lines.append(warning_line(unsupported))
+    lines.append("삭제하거나 처음부터 다시 만들려면 아래 버튼을 누르세요.")
+    return "\n".join(lines)

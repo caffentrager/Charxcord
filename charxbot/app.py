@@ -39,10 +39,11 @@ class Bot(discord.Client):
         self.llm = llm or LLMClient(settings)
         self.library = Library(settings.data_dir)
         self.bindings = Bindings(settings.data_dir)
-        self.histories = HistoryStore(settings.data_dir, settings.history_turns * 2)
+        self.histories = HistoryStore(settings.data_dir, max(settings.history_keep_turns, settings.history_turns) * 2)
         self.swipes = SwipeStore(settings.data_dir)  # 마지막 답변의 후보들과 조작 버튼 상태
         self.engine = ChatEngine(settings, self.llm, self.histories)
         self.duo = DuoManager(self)
+        self.engine.conf_for = self.bindings.conf  # 채널별 설정(/캐릭터 설정, /캐릭터 로어북)을 엔진이 읽는다
         self._http: aiohttp.ClientSession | None = None
         self._busy: set[int] = set()  # 삭제·재생성 버튼을 처리 중인 채널
         self.locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -224,7 +225,7 @@ class Bot(discord.Client):
             await self.post_opening(new, rec["character"], opening)
         except discord.HTTPException:
             log.exception("첫 인사 전송 실패")
-        await self.refresh_notice(moved or rec, notice_text(char.name, new), panel_view("c", new.id))
+        await self.refresh_notice(moved or rec, notice_text(char.name, new, char.unsupported), panel_view("c", new.id))
         return new
 
     # ---- 생명주기 ----
@@ -378,7 +379,7 @@ class Bot(discord.Client):
                 await self.post_opening(channel, cid, opening)
             except discord.HTTPException:
                 log.exception("첫 인사 전송 실패")
-        notice = await say(notice_text(c.name, channel), view=panel_view("c", channel.id))
+        notice = await say(notice_text(c.name, channel, c.unsupported), view=panel_view("c", channel.id))
         self.bindings.set_notice(channel.id, m.channel.id, notice.id)  # 삭제·재생성 때 이 메시지를 지우거나 고친다
 
     async def post_opening(self, channel: discord.abc.Messageable, character_id: str, opening: str) -> None:

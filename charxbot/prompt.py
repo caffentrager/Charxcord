@@ -23,6 +23,7 @@ CHANNEL_NOTE = (
 )
 
 _COMMENT = re.compile(r"\{\{//.*?\}\}", re.S)
+_NONE = re.compile(r"\{\{\s*none\s*\}\}", re.I)  # Risu의 빈 매크로
 _CHAR = re.compile(r"\{\{\s*char\s*\}\}|<BOT>", re.I)
 _USER = re.compile(r"\{\{\s*user\s*\}\}|<USER>", re.I)
 _ORIGINAL = re.compile(r"\{\{\s*original\s*\}\}", re.I)
@@ -33,7 +34,7 @@ def apply_macros(text: str, char: str, user: str) -> str:
     """{{char}}, {{user}}, <BOT>, <USER>를 바꾸고 {{// 주석}}은 지운다. 이름에 역슬래시가 있어도 안전하게 치환한다."""
     if not text:
         return ""
-    text = _COMMENT.sub("", text)
+    text = _NONE.sub("", _COMMENT.sub("", text))
     text = _CHAR.sub(lambda _m: char, text)
     return _USER.sub(lambda _m: user, text)
 
@@ -131,9 +132,12 @@ def select_lore(entries: list[LoreEntry], scan_text: str, char_budget: int, toke
     return sorted(chosen, key=lambda e: e.insertion_order)
 
 
-def build_dynamic(c: Character, user_name: str, scan_text: str, lore_budget: int, time_note: str = "") -> str:
+def build_dynamic(c: Character, user_name: str, scan_text: str, lore_budget: int, time_note: str = "",
+                  enabled: bool = True, off: frozenset[int] = frozenset()) -> str:
+    """enabled=False면 로어북을 쓰지 않고, off에 든 항목 번호(LoreEntry.index)는 뺀다(채널 설정)."""
     parts = []
-    lore = select_lore(c.lorebook, scan_text, lore_budget, c.lore_token_budget, c.lore_recursive)
+    entries = [e for e in c.lorebook if e.index not in off] if enabled else []
+    lore = select_lore(entries, scan_text, lore_budget, c.lore_token_budget, c.lore_recursive)
     if lore:
         body = "\n".join(f"- {apply_macros(strip_directives(e.content), c.name, user_name)}" for e in lore)
         parts.append(f"[세계관·설정 참고]\n{body}")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Callable
 
 import aiohttp
 
@@ -37,6 +38,9 @@ def fit_history(hist: list[dict], budget: int) -> list[dict]:
 class ChatEngine:
     def __init__(self, settings: Settings, llm: LLMClient, histories: HistoryStore) -> None:
         self.s, self.llm, self.histories = settings, llm, histories
+        # 채널별 설정(온도, 최대 토큰, 로어북 끄기 등)을 돌려주는 함수. 봇이 연결한다. 기본은 설정 없음.
+        self.conf_for: Callable[[int | str], dict] = lambda channel_id: {}
+        self.last_stats: dict[int | str, dict] = {}  # 채널별 마지막 요청의 토큰 수·속도
 
     def main_prompt(self) -> str:
         """모든 캐릭터에 공통인 문체·규칙 지시. 매번 읽어서 봇을 끄지 않고도 고칠 수 있다. 없으면 빈 문자열(기본 지시를 쓴다)."""
@@ -45,15 +49,21 @@ class ChatEngine:
         except OSError:
             return ""
 
-    def dynamic_prompt(self, c: Character, owner: str, scan_text: str) -> str:
-        """이번 대화에서 켜진 로어북 항목과(선택) 시간대. 대화마다 달라진다."""
-        return prompt.build_dynamic(c, owner, scan_text, self.s.lore_char_budget,
-                                    time_context() if self.s.inject_time else "")
+    def conf(self, channel_id: int | str | None) -> dict:
+        return self.conf_for(channel_id) if channel_id is not None else {}
 
-    def system_prompt(self, c: Character, owner: str, scan_text: str, multi_user: bool = False, note: str = "") -> str:
+    def dynamic_prompt(self, c: Character, owner: str, scan_text: str, channel_id: int | str | None = None) -> str:
+        """이번 대화에서 켜진 로어북 항목과(선택) 시간대. 대화마다 달라진다. 채널 설정으로 로어북을 끄거나 항목을 뺄 수 있다."""
+        conf = self.conf(channel_id)
+        return prompt.build_dynamic(c, owner, scan_text, self.s.lore_char_budget,
+                                    time_context() if self.s.inject_time else "",
+                                    enabled=conf.get("lore", True), off=frozenset(conf.get("lore_off", ())))
+
+    def system_prompt(self, c: Character, owner: str, scan_text: str, multi_user: bool = False, note: str = "",
+                      channel_id: int | str | None = None) -> str:
         """맨 앞 system. LORE_POSITION=system이면 로어북도 여기에 붙고, end(기본)이면 대화 끝 system 메시지로 따로 간다."""
         persona = prompt.build_persona(c, owner, self.s.persona_char_budget, self.main_prompt(), multi_user, note)
-        extra = self.dynamic_prompt(c, owner, scan_text) if self.s.lore_position == "system" else ""
+        extra = self.dynamic_prompt(c, owner, scan_text, channel_id) if self.s.lore_position == "system" else ""
         return "\n\n".join(p for p in (persona, extra) if p)
 
     async def opening(self, c: Character, owner: str, choice: int | None = None) -> str:
@@ -81,13 +91,13 @@ class ChatEngine:
         multi = not speaker_is_owner or any(m["content"].startswith(SPEAKER_PREFIX) for m in hist)
         depth = c.lore_scan_depth or self.s.lore_scan_messages  # 카드가 정한 스캔 깊이가 우선
         scan = "\n".join([*(m["content"] for m in hist[-depth:]), text])
-        system = self.system_prompt(c, owner, scan, multi, note)
+        system = self.system_prompt(c, owner, scan, multi, note, channel_id)
         post = prompt.post_history(c, owner)
         sent = f"{user_turn}\n\n(캐릭터 지침: {post})" if post else user_turn
-        messages = [*fit_history(hist, self.s.history_char_budget), {"role": "user", "content": sent}]
+        messages = [*self.recent_history(channel_id, hist), {"role": "user", "content": sent}]
         if self.s.lore_position == "end":
             # Risu의 `@@depth 0`처럼 로어북을 생성 직전(마지막 메시지)에 둔다. 맨 앞 system에 묻어 두면 모델이 훨씬 덜 쓴다.
-            lore = self.dynamic_prompt(c, owner, scan)
+            lore = self.dynamic_prompt(c, owner, scan, channel_id)
             if lore:
                 messages.append({"role": "system", "content": lore})
         return user_turn, system, messages, sent
@@ -102,14 +112,14 @@ class ChatEngine:
         user_turn, system, messages, sent = self.build_request(channel_id, c, owner, speaker, text, speaker_is_owner, note)
         hist = self.histories.get(channel_id)
         try:
-            out = await self._ask(system, messages, max_tokens)
+            out = await self._ask(system, messages, max_tokens, channel_id)
         except LLMHTTPError as e:
             log.warning("LLM HTTP 오류: %s", e)
             if e.context_overflow and hist:
                 self.histories.delete(channel_id)  # 기억이 너무 길면 비우고 현재 메시지만으로 한 번 더 시도
                 try:
                     tail = [m for m in messages[-1:] if m["role"] == "system"]  # 끝에 붙은 로어북은 유지
-                    out = await self._ask(system, [{"role": "user", "content": sent}, *tail], max_tokens)
+                    out = await self._ask(system, [{"role": "user", "content": sent}, *tail], max_tokens, channel_id)
                 except (LLMHTTPError, aiohttp.ClientError, asyncio.TimeoutError) as e2:
                     log.warning("재시도도 실패: %r", e2)
                     return None, "모델 서버가 오류를 냈어요. 잠시 후 다시 시도해 주세요."
@@ -147,14 +157,14 @@ class ChatEngine:
         depth = c.lore_scan_depth or self.s.lore_scan_messages
         scan = "\n".join(m["content"] for m in hist[-depth:])
         multi = any(m["content"].startswith(SPEAKER_PREFIX) for m in hist)
-        system = self.system_prompt(c, owner, scan, multi, note)
-        messages = [*fit_history(hist, self.s.history_char_budget), {"role": "user", "content": CONTINUE_NUDGE}]
+        system = self.system_prompt(c, owner, scan, multi, note, channel_id)
+        messages = [*self.recent_history(channel_id, hist), {"role": "user", "content": CONTINUE_NUDGE}]
         if self.s.lore_position == "end":
-            lore = self.dynamic_prompt(c, owner, scan)
+            lore = self.dynamic_prompt(c, owner, scan, channel_id)
             if lore:
                 messages.append({"role": "system", "content": lore})
         try:
-            out = await self._ask(system, messages)
+            out = await self._ask(system, messages, None, channel_id)
         except LLMHTTPError as e:
             log.warning("이어쓰기 LLM HTTP 오류: %s", e)
             return None, ("캐릭터 설정이나 대화가 너무 길어서 이어 쓰지 못했어요." if e.context_overflow
@@ -165,7 +175,22 @@ class ChatEngine:
         out = strip_asset_tags(out)
         return (out, None) if out else (None, "이어 쓸 내용이 나오지 않았어요.")
 
-    async def _ask(self, system: str, messages: list[dict], max_tokens: int | None = None) -> str:
-        if max_tokens:
-            return await self.llm.chat(system, messages, max_tokens=max_tokens)
-        return await self.llm.chat(system, messages)
+    def recent_history(self, channel_id: int | str, hist: list[dict]) -> list[dict]:
+        """모델에 보낼 최근 대화: 최근 history_turns번만, 채널 설정의 글자 수 예산 안에서(항상 user 턴으로 시작)."""
+        budget = self.conf(channel_id).get("history_chars") or self.s.history_char_budget
+        return fit_history(hist[-self.s.history_turns * 2:], budget)
+
+    async def _ask(self, system: str, messages: list[dict], max_tokens: int | None = None,
+                   channel_id: int | str | None = None) -> str:
+        """채널 설정(온도·top_p·top_k·최대 토큰)을 얹어 모델을 부르고, 토큰 수·속도를 채널별로 기억해 둔다."""
+        conf = self.conf(channel_id)
+        kw = {k: conf[k] for k in ("temperature", "top_p", "top_k") if k in conf}
+        limit = max_tokens or conf.get("max_tokens")
+        if limit:
+            kw["max_tokens"] = limit
+        out = await self.llm.chat(system, messages, **kw)
+        stats = getattr(out, "stats", None)
+        if stats and channel_id is not None:
+            self.last_stats[channel_id] = stats
+        return out
+

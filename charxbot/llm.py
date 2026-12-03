@@ -22,6 +22,30 @@ class LLMHTTPError(Exception):
         return self.status == 400 and ("context" in low or "exceed" in low)
 
 
+class Reply(str):
+    """모델 답변 텍스트(str)에 이번 요청의 토큰 수·속도(stats)를 덧붙인 것. 일반 문자열처럼 쓰면 된다."""
+
+    stats: dict | None = None
+
+    def __new__(cls, text: str, stats: dict | None = None):
+        obj = super().__new__(cls, text)
+        obj.stats = stats
+        return obj
+
+
+def request_stats(data: dict, model: str, seconds: float) -> dict:
+    """llama-server 응답의 usage·timings에서 토큰 수와 속도를 뽑는다(없는 값은 None)."""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+
+    def num(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    return {"model": data.get("model") if isinstance(data.get("model"), str) else model,
+            "prompt_tokens": num(usage.get("prompt_tokens")), "completion_tokens": num(usage.get("completion_tokens")),
+            "tokens_per_second": num(timings.get("predicted_per_second")), "prompt_per_second": num(timings.get("prompt_per_second")),
+            "seconds": round(seconds, 2)}
+
+
 class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self.s = settings
@@ -42,15 +66,16 @@ class LLMClient:
         return self.s.llm_url.split("/v1/")[0]
 
     async def chat(self, system: str, messages: list[dict], *, max_tokens: int | None = None,
-                   temperature: float | None = None, timeout: float = 120) -> str:
+                   temperature: float | None = None, top_p: float | None = None, top_k: int | None = None,
+                   timeout: float = 120) -> "Reply":
         await self.start()
         payload = {
             "model": self.s.llm_model,
             "messages": [{"role": "system", "content": system}, *messages],
             "max_tokens": max_tokens or self.s.max_tokens,
             "temperature": self.s.temperature if temperature is None else temperature,
-            "top_p": self.s.top_p,
-            "top_k": self.s.top_k,
+            "top_p": self.s.top_p if top_p is None else top_p,
+            "top_k": self.s.top_k if top_k is None else top_k,
             "stream": False,
         }
         t0 = time.monotonic()
@@ -68,4 +93,4 @@ class LLMClient:
         if self.log:
             self.log.record(payload, output=out, elapsed=time.monotonic() - t0,
                             usage=data.get("usage"))
-        return out
+        return Reply(out, request_stats(data, self.s.llm_model, time.monotonic() - t0))

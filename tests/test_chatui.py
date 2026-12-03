@@ -145,3 +145,22 @@ def test_recreate_and_reset_use_persona_name_in_greeting(tmp_path):
     it = interaction(channel=ch)
     run(command(bot, "초기화")(it))
     assert "다은" in ch.send.call_args_list[0].args[0] and "민수" not in ch.send.call_args_list[0].args[0]
+
+
+def test_notice_and_info_show_unsupported_warning(tmp_path):
+    from charxbot.panel import notice_text
+    ch = SimpleNamespace(mention="<#7>")
+    plain = notice_text("리제", ch)
+    assert "⚠️" not in plain and "<#7>" in plain
+    warned = notice_text("리제", ch, ["a", "b", "c", "d", "e"])
+    assert "⚠️" in warned and "외 2개" in warned and "/캐릭터 정보" in warned
+    bot, cid, _ = setup(tmp_path)
+    char = bot.library.get(cid)
+    char.unsupported = ["Risu 모듈(module.risum)의 스크립트·트리거"]
+    it = interaction()
+    run(command(bot, "정보")(it))
+    assert "지원하지 않는 기능" in it.response.send_message.call_args.args[0] and "module.risum" in it.response.send_message.call_args.args[0]
+
+
+def test_none_macro_is_removed():
+    assert prompt.apply_macros("가{{none}}나 {{NONE}}다", "x", "y") == "가나 다"
