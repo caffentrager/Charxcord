@@ -14,13 +14,18 @@ import discord
 ACTIONS = {
     "del": ("삭제", "🗑️", discord.ButtonStyle.danger),
     "redo": ("삭제 후 재생성", "🔄", discord.ButtonStyle.secondary),
+    "greet": ("첫 인사", "💬", discord.ButtonStyle.primary),
+    "set": ("설정", "⚙️", discord.ButtonStyle.secondary),
+    "lore": ("로어북", "📖", discord.ButtonStyle.secondary),
+    "persona": ("페르소나", "👤", discord.ButtonStyle.secondary),
 }
+OPEN_ACTIONS = ("greet", "set", "lore", "persona")  # 누르면 설정 창을 여는 버튼들(둘째 줄)
 
 
-class PanelButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:(?P<act>del|redo):(?P<kind>c):(?P<cid>[0-9]+)"):
+class PanelButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:(?P<act>del|redo|greet|set|lore|persona):(?P<kind>c):(?P<cid>[0-9]+)"):
     def __init__(self, act: str, kind: str, channel_id: int) -> None:
         label, emoji, style = ACTIONS[act]
-        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style,
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style, row=1 if act in OPEN_ACTIONS else 0,
                                            custom_id=f"cx:{act}:{kind}:{channel_id}"))
         self.act, self.kind, self.channel_id = act, kind, channel_id
 
@@ -32,10 +37,24 @@ class PanelButton(discord.ui.DynamicItem[discord.ui.Button], template=r"cx:(?P<a
         await interaction.client.panel_click(interaction, self.act, self.kind, self.channel_id)
 
 
-def panel_view(kind: str, channel_id: int) -> discord.ui.View:
-    """안내 메시지에 붙일 버튼 줄. timeout=None이라 메시지가 있는 동안 계속 눌린다."""
+def panel_extras(char) -> tuple[str, ...]:
+    """카드에 맞게 보일 설정 버튼: 설정·페르소나는 항상, 첫 인사는 인사가 둘 이상일 때, 로어북은 항목이 있을 때만."""
+    from .prompt import greeting_options
+    out = []
+    if len(greeting_options(char, "x")) > 1:
+        out.append("greet")
+    out.append("set")
+    if char.lorebook:
+        out.append("lore")
+    out.append("persona")
+    return tuple(out)
+
+
+def panel_view(kind: str, channel_id: int, extras: tuple[str, ...] = ()) -> discord.ui.View:
+    """안내 메시지에 붙일 버튼. 첫 줄은 🗑️ 삭제·🔄 재생성, 둘째 줄은 extras(첫 인사·설정·로어북·페르소나).
+    timeout=None이라 메시지가 있는 동안 계속 눌린다."""
     view = discord.ui.View(timeout=None)
-    for act in ("del", "redo"):
+    for act in ("del", "redo", *(a for a in OPEN_ACTIONS if a in extras)):
         view.add_item(PanelButton(act, kind, channel_id))
     return view
 

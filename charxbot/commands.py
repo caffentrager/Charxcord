@@ -9,8 +9,7 @@ import discord
 from discord import app_commands
 
 from . import prompt
-from .chatui import (MAX_OPTIONS, GreetingView, LoreView, ModelView, PersonaModal, SettingsModal, conf_summary,
-                     lore_text, stats_text)
+from .chatui import ModelView, conf_summary, stats_text
 from .export import export_chat
 from .panel import main_guide  # noqa: F401  (다른 곳에서 commands.main_guide로 가져다 쓴다)
 from .textutil import channel_name
@@ -169,14 +168,7 @@ def register_commands(bot: "Bot") -> None:
         if interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
             await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
             return
-        options = prompt.greeting_options(c, bot.user_name(rec))
-        if len(options) < 2:
-            await interaction.response.send_message("이 카드는 첫 인사가 하나뿐이에요.", ephemeral=True)
-            return
-        note = f" (앞의 {MAX_OPTIONS}개만 보여요)" if len(options) > MAX_OPTIONS else ""
-        await interaction.response.send_message(
-            f"첫 인사 {len(options)}개{note} 중에 고르면 **대화 기억이 지워지고** 그 인사로 새로 시작해요.",
-            view=GreetingView(bot, interaction.channel_id, interaction.user.id, options), ephemeral=True)
+        await bot.open_ui(interaction, "greet", interaction.channel_id)
 
     @char.command(name="페르소나", description="이 채널에서 나(사용자)의 이름과 설정을 정합니다")
     async def persona(interaction: discord.Interaction) -> None:
@@ -187,9 +179,7 @@ def register_commands(bot: "Bot") -> None:
         if interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
             await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
             return
-        current_persona = rec.get("persona") or {}
-        await interaction.response.send_modal(PersonaModal(
-            bot, interaction.channel_id, current_persona.get("name", ""), current_persona.get("description", "")))
+        await bot.open_ui(interaction, "persona", interaction.channel_id)
 
     async def owner_only(interaction: discord.Interaction, rec: dict) -> bool:
         """올린 사람이나 채널 관리 권한이 있는 사람만 통과시키고, 아니면 안내한다."""
@@ -203,15 +193,14 @@ def register_commands(bot: "Bot") -> None:
         got = await current(interaction)
         if got is None or not await owner_only(interaction, got[0]):
             return
-        await interaction.response.send_modal(SettingsModal(bot, interaction.channel_id))
+        await bot.open_ui(interaction, "set", interaction.channel_id)
 
     @char.command(name="로어북", description="로어북을 보고 켜고 끕니다")
     async def lorebook(interaction: discord.Interaction) -> None:
         got = await current(interaction)
         if got is None or not await owner_only(interaction, got[0]):
             return
-        await interaction.response.send_message(lore_text(bot, interaction.channel_id),
-                                                view=LoreView(bot, interaction.channel_id, interaction.user.id), ephemeral=True)
+        await bot.open_ui(interaction, "lore", interaction.channel_id)
 
     @char.command(name="모델", description="이 채널의 캐릭터가 쓸 모델(로컬 / Claude / Codex)을 고릅니다")
     async def model(interaction: discord.Interaction) -> None:

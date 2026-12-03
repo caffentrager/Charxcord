@@ -11,7 +11,7 @@ import aiohttp
 import discord
 from discord import app_commands
 
-from . import charx
+from . import charx, prompt
 from .charx import Character, CharxError
 from .chat import ChatEngine
 from .commands import register_commands
@@ -19,8 +19,10 @@ from . import realm
 from .config import ROOT, Settings, load_env
 from .duo import DuoManager
 from .llm import LLMClient
-from .chatui import EDIT_LIMIT, EditModal, SwipeButton, swipe_view
-from .panel import ConfirmView, ModelSelect, PanelButton, main_guide, model_view, notice_text, panel_view
+from .chatui import (EDIT_LIMIT, MAX_OPTIONS, EditModal, GreetingView, LoreView, PersonaModal, SettingsModal, SwipeButton,
+                     lore_text, swipe_view)
+from .panel import (OPEN_ACTIONS, ConfirmView, ModelSelect, PanelButton, main_guide, model_view, notice_text, panel_extras,
+                    panel_view)
 from .status import extract_status
 from .store import Bindings, HistoryStore, Library, SwipeStore
 from .textutil import channel_name, chunk, sanitize_name, split_reply
@@ -194,6 +196,31 @@ class Bot(discord.Client):
             log.info("안내 메시지를 고치지 못했어요(무시): %s", e)
 
     # ---- 안내 메시지 버튼: 삭제 / 삭제 후 재생성 ----
+    async def open_ui(self, interaction: discord.Interaction, act: str, channel_id: int) -> None:
+        """설정 창을 연다: 첫 인사 고르기, 생성 설정, 로어북, 페르소나. 슬래시 명령과 안내 메시지의 버튼이 함께 쓴다(권한은 부르는 쪽이 확인)."""
+        got = self.character_of(channel_id)
+        if got is None:
+            await interaction.response.send_message("이미 지워진 채널이에요.", ephemeral=True)
+            return
+        rec, c = got
+        if act == "set":
+            await interaction.response.send_modal(SettingsModal(self, channel_id))
+        elif act == "persona":
+            p = rec.get("persona") or {}
+            await interaction.response.send_modal(PersonaModal(self, channel_id, p.get("name", ""), p.get("description", "")))
+        elif act == "lore":
+            await interaction.response.send_message(lore_text(self, channel_id),
+                                                    view=LoreView(self, channel_id, interaction.user.id), ephemeral=True)
+        elif act == "greet":
+            options = prompt.greeting_options(c, self.user_name(rec))
+            if len(options) < 2:
+                await interaction.response.send_message("이 카드는 첫 인사가 하나뿐이에요.", ephemeral=True)
+                return
+            note = f" (앞의 {MAX_OPTIONS}개만 보여요)" if len(options) > MAX_OPTIONS else ""
+            await interaction.response.send_message(
+                f"첫 인사 {len(options)}개{note} 중에 고르면 **대화 기억이 지워지고** 그 인사로 새로 시작해요.",
+                view=GreetingView(self, channel_id, interaction.user.id, options), ephemeral=True)
+
     async def panel_click(self, interaction: discord.Interaction, act: str, kind: str, channel_id: int) -> None:
         rec = self.bindings.get(channel_id)
         if rec is None:
@@ -201,6 +228,9 @@ class Bot(discord.Client):
             return
         if interaction.user.id != rec["owner_id"] and not interaction.permissions.manage_channels:
             await interaction.response.send_message("올린 사람이나 채널 관리 권한이 있는 사람만 쓸 수 있어요.", ephemeral=True)
+            return
+        if act in OPEN_ACTIONS:  # 설정 창을 여는 버튼: 확인 없이 바로 연다
+            await self.open_ui(interaction, act, channel_id)
             return
         got = self.character_of(channel_id)
         name = got[1].name if got else "캐릭터"
@@ -264,7 +294,8 @@ class Bot(discord.Client):
             await self.post_opening(new, rec["character"], opening)
         except discord.HTTPException:
             log.exception("첫 인사 전송 실패")
-        await self.refresh_notice(moved or rec, notice_text(char.name, new, char.unsupported), panel_view("c", new.id))
+        await self.refresh_notice(moved or rec, notice_text(char.name, new, char.unsupported),
+                                  panel_view("c", new.id, panel_extras(char)))
         return new
 
     # ---- 생명주기 ----
@@ -421,7 +452,7 @@ class Bot(discord.Client):
                 await self.post_opening(channel, cid, opening)
             except discord.HTTPException:
                 log.exception("첫 인사 전송 실패")
-        notice = await say(notice_text(c.name, channel, c.unsupported), view=panel_view("c", channel.id))
+        notice = await say(notice_text(c.name, channel, c.unsupported), view=panel_view("c", channel.id, panel_extras(c)))
         self.bindings.set_notice(channel.id, m.channel.id, notice.id)  # 삭제·재생성 때 이 메시지를 지우거나 고친다
 
     async def post_opening(self, channel: discord.abc.Messageable, character_id: str, opening: str) -> None:

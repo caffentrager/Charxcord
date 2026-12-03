@@ -8,7 +8,7 @@ from make_sample_charx import CARD
 from test_app import FakeLLM, make_bot, make_guild, make_message, run
 
 from charxbot import prompt
-from charxbot.chatui import MAX_OPTIONS, GreetingView, PersonaModal, preview
+from charxbot.chatui import MAX_OPTIONS, GreetingView, LoreView, PersonaModal, SettingsModal, preview
 from charxbot.charx import Character, parse_charx
 
 
@@ -164,3 +164,50 @@ def test_notice_and_info_show_unsupported_warning(tmp_path):
 
 def test_none_macro_is_removed():
     assert prompt.apply_macros("가{{none}}나 {{NONE}}다", "x", "y") == "가나 다"
+
+
+# ---- 안내 메시지의 설정 버튼 ----
+def test_panel_extras_follow_the_card():
+    from charxbot.panel import panel_extras, panel_view
+    plain = Character(name="a", first_mes="hi")
+    assert panel_extras(plain) == ("set", "persona")
+    rich = Character(name="a", first_mes="hi", alternate_greetings=["b"], lorebook=[object()])
+    assert panel_extras(rich) == ("greet", "set", "lore", "persona")
+    ids = [getattr(i, "item", i).custom_id for i in panel_view("c", 5, panel_extras(rich)).children]
+    assert ids == ["cx:del:c:5", "cx:redo:c:5", "cx:greet:c:5", "cx:set:c:5", "cx:lore:c:5", "cx:persona:c:5"]
+    rows = {getattr(i, "item", i).custom_id: getattr(i, "item", i).row for i in panel_view("c", 5, panel_extras(rich)).children}
+    assert rows["cx:del:c:5"] == 0 and rows["cx:set:c:5"] == 1 and rows["cx:persona:c:5"] == 1
+
+
+def panel_click(bot, act, **kw):
+    it = interaction(**kw)
+    run(bot.panel_click(it, act, "c", 777))
+    return it
+
+
+def test_panel_buttons_open_the_same_windows_as_the_commands(tmp_path):
+    bot, cid, _ = setup(tmp_path)
+    it = panel_click(bot, "set")
+    assert isinstance(it.response.send_modal.call_args.args[0], SettingsModal)
+    bot.bindings.set_persona(777, "다은", "설명")
+    it = panel_click(bot, "persona")
+    assert it.response.send_modal.call_args.args[0].name_input.default == "다은"
+    it = panel_click(bot, "lore")
+    assert it.response.send_message.call_args.kwargs["ephemeral"] and isinstance(it.response.send_message.call_args.kwargs["view"], LoreView)
+    it = panel_click(bot, "greet")
+    assert isinstance(it.response.send_message.call_args.kwargs["view"], GreetingView)
+    assert "기억이 지워지고" in it.response.send_message.call_args.args[0]
+    one, _, _ = setup(tmp_path / "b", alts=())
+    it = panel_click(one, "greet")
+    assert "하나뿐" in it.response.send_message.call_args.args[0]
+
+
+def test_panel_open_buttons_check_permission_and_existence(tmp_path):
+    bot, _, _ = setup(tmp_path)
+    for act in ("set", "persona", "lore", "greet"):
+        it = panel_click(bot, act, user_id=9)
+        assert "올린 사람" in it.response.send_message.call_args.args[0] and not it.response.send_modal.called
+    assert panel_click(bot, "set", user_id=9, manage=True).response.send_modal.called
+    gone = interaction()
+    run(bot.panel_click(gone, "set", "c", 12345))
+    assert "이미 지워진" in gone.response.send_message.call_args.args[0]
