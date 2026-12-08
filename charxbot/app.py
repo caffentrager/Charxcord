@@ -6,12 +6,14 @@ import logging
 import sys
 import time
 from collections import defaultdict
+from dataclasses import replace
 
 import aiohttp
 import discord
 from discord import app_commands
 
 from . import charx, prompt
+from .api_settings import local_api_urls
 from .charx import Character, CharxError
 from .chat import ChatEngine
 from .commands import register_commands
@@ -25,7 +27,7 @@ from .panel import (OPEN_ACTIONS, ConfirmView, ModelSelect, PanelButton, main_gu
                     panel_view)
 from .status import extract_status
 from .sessions import SessionManager
-from .store import Bindings, FavoriteStore, HistoryStore, Library, MsgMapStore, SwipeStore
+from .store import Bindings, FavoriteStore, HistoryStore, Library, MsgMapStore, SwipeStore, read_json, write_json
 from .textutil import channel_name, chunk, sanitize_name, split_reply
 
 log = logging.getLogger("charxbot")
@@ -38,6 +40,19 @@ class Bot(discord.Client):
         intents = discord.Intents.default()
         intents.message_content = True  # 개발자 포털에서도 켜야 함
         super().__init__(intents=intents)
+        self.local_api_path = settings.data_dir / "local_api.json"
+        saved_api = read_json(self.local_api_path, {})
+        if isinstance(saved_api, dict):
+            url, model = saved_api.get("url"), saved_api.get("model")
+            if isinstance(url, str) and isinstance(model, str) and model.strip():
+                try:
+                    chat_url, _ = local_api_urls(url)
+                except ValueError:
+                    log.warning("저장된 로컬 API 주소가 잘못되어 시작 설정을 사용합니다.")
+                else:
+                    settings = replace(settings, llm_url=chat_url, llm_model=model)
+                    if isinstance(llm, LLMClient):
+                        llm.s = settings
         self.s = settings
         self.llm = llm or LLMClient(settings)
         self.library = Library(settings.data_dir)
@@ -58,6 +73,19 @@ class Bot(discord.Client):
         self.started = time.monotonic()
         self.tree = app_commands.CommandTree(self)
         register_commands(self)
+
+    def save_local_api(self, previous: Settings, url: str, model: str) -> str:
+        if previous is not self.s:
+            return "다른 창에서 API 설정이 바뀌었어요. `/봇설정 api`를 다시 열어 주세요."
+        updated = replace(self.s, llm_url=url, llm_model=model)
+        try:
+            write_json(self.local_api_path, {"url": url, "model": model})
+        except OSError:
+            log.exception("로컬 API 설정 저장 실패")
+            return "API 설정을 저장하지 못했어요. 파일 권한을 확인해 주세요."
+        self.s = self.llm.s = self.engine.s = updated
+        display_model = discord.utils.escape_markdown(model[:200])
+        return f"로컬 API 설정을 저장했어요. 다음 요청부터 적용돼요.\n모델: {display_model}"
 
     # ---- 조회 ----
     def main_channels(self) -> set[int]:

@@ -94,7 +94,7 @@ class LLMClient:
 
     @property
     def base_url(self) -> str:
-        return self.s.llm_url.split("/v1/")[0]
+        return self.s.llm_url.rsplit("/v1/", 1)[0]
 
     async def chat(self, system: str, messages: list[dict], *, max_tokens: int | None = None,
                    temperature: float | None = None, top_p: float | None = None, top_k: int | None = None,

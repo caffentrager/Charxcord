@@ -1,4 +1,4 @@
-"""슬래시 명령: /상태, /메인채널 …, /캐릭터 …"""
+"""슬래시 명령: /상태, /봇설정 …, /메인채널 …, /캐릭터 …"""
 from __future__ import annotations
 
 import datetime
@@ -9,6 +9,7 @@ import discord
 from discord import app_commands
 
 from . import prompt
+from .api_settings import LocalAPIModal, can_edit_api
 from .chatui import FavoritesView, ModelView, conf_summary, fav_text, stats_text
 from .export import export_chat
 from .panel import main_guide  # noqa: F401  (다른 곳에서 commands.main_guide로 가져다 쓴다)
@@ -25,6 +26,15 @@ def register_commands(bot: "Bot") -> None:
     async def status(interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         await interaction.followup.send("\n".join(await bot.status_lines()), ephemeral=True)
+
+    settings = app_commands.Group(name="봇설정", description="봇 전체 설정 (디스코드 앱 소유자 전용)", guild_only=True)
+
+    @settings.command(name="api", description="로컬 API 주소를 바꾸고 서버에서 사용할 모델을 고릅니다")
+    async def local_api(interaction: discord.Interaction) -> None:
+        if await can_edit_api(bot, interaction):
+            await interaction.response.send_modal(LocalAPIModal(bot))
+
+    tree.add_command(settings)
 
     # ---- 메인 채널 ----
     main = app_commands.Group(name="메인채널", description="charx 파일을 올려 캐릭터 채널을 만드는 채널 관리 (채널 관리 권한 필요)",
