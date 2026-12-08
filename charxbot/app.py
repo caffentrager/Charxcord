@@ -500,7 +500,16 @@ class Bot(discord.Client):
                 await self.post_opening(channel, cid, opening)
             except discord.HTTPException:
                 log.exception("첫 인사 전송 실패")
-        notice = await say(notice_text(c.name, channel, c.unsupported), view=panel_view("c", channel.id, panel_extras(c)))
+        text, view = notice_text(c.name, channel, c.unsupported), panel_view("c", channel.id, panel_extras(c))
+        if m.channel.permissions_for(m.guild.me).manage_messages:
+            # 올린 메시지(주소·파일)는 지우고 안내만 남긴다. 답장으로 달면 '삭제된 메시지' 표시가 남으니 그냥 보낸다.
+            notice = await m.channel.send(text, view=view, allowed_mentions=NO_MENTIONS)
+            try:
+                await m.delete()
+            except discord.HTTPException as e:
+                log.info("업로드 메시지를 지우지 못했어요: %s", e)
+        else:
+            notice = await say(text, view=view)  # 메시지 관리 권한이 없으면 지우지 못하니 답장으로 남긴다
         self.bindings.set_notice(channel.id, m.channel.id, notice.id)  # 삭제·재생성 때 이 메시지를 지우거나 고친다
 
     async def post_opening(self, channel: discord.abc.Messageable, character_id: str, opening: str) -> None:

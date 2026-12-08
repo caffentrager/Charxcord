@@ -55,6 +55,7 @@ def make_message(guild, channel_id=1, content="", attachments=(), author_id=5, m
     ch.typing.return_value.__aenter__ = AsyncMock()
     ch.typing.return_value.__aexit__ = AsyncMock(return_value=False)
     ch.send = AsyncMock()
+    ch.permissions_for.return_value = SimpleNamespace(manage_messages=False)  # 기본: 올린 메시지를 못 지우니 답장으로 안내
     m = MagicMock()
     m.author = SimpleNamespace(id=author_id, display_name="민수", bot=False)
     m.guild, m.channel, m.content, m.attachments, m.mentions = guild, ch, content, list(attachments), list(mentions)
@@ -64,6 +65,7 @@ def make_message(guild, channel_id=1, content="", attachments=(), author_id=5, m
     notice.delete = AsyncMock()  # 생성 중 메시지를 지울 때
     notice.edit = AsyncMock()
     m.reply = AsyncMock(return_value=notice)
+    m.delete = AsyncMock()
     m.id = next(_MSG_IDS)
     m.notice = notice
     return m
@@ -206,10 +208,13 @@ def test_mention_in_main_channel_gives_usage_hint(tmp_path):
 
 
 # ---- 메인 채널의 ❌ 로 채널 지우기 ----
-def upload_one(tmp_path, **kw):
+def upload_one(tmp_path, can_delete=False, **kw):
     bot = make_bot(tmp_path, main_channel_ids=frozenset({1}), **kw)
     g = make_guild()
     m = make_message(g, attachments=[attachment(make_charx())], author_id=5)
+    if can_delete:
+        m.channel.permissions_for.return_value = SimpleNamespace(manage_messages=True)
+        m.channel.send.return_value = SimpleNamespace(id=5151)
     run(bot.on_message(m))
     return bot, g, m
 
@@ -254,6 +259,22 @@ def test_upload_notice_has_buttons_and_is_remembered(tmp_path):
     m.notice.add_reaction.assert_not_called()
     rec = bot.bindings.get(777)
     assert rec["notice_message"] == 4242 and rec["notice_channel"] == 1
+
+
+def test_upload_message_is_deleted_and_only_the_notice_stays_when_bot_can_manage_messages(tmp_path):
+    bot, g, m = upload_one(tmp_path, can_delete=True)
+    m.delete.assert_awaited_once()
+    m.reply.assert_not_called()  # 답장으로 달면 '삭제된 메시지' 표시가 남는다
+    kw = m.channel.send.call_args
+    assert "<#777>" in kw.args[0] and buttons_of(kw.kwargs["view"])
+    rec = bot.bindings.get(777)
+    assert rec["notice_channel"] == 1 and rec["notice_message"] == m.channel.send.return_value.id
+
+
+def test_upload_message_stays_and_notice_is_a_reply_without_manage_messages(tmp_path):
+    bot, g, m = upload_one(tmp_path)
+    m.delete.assert_not_called()
+    m.reply.assert_awaited()
 
 
 def make_interaction(g, user_id=5, manage=False):
